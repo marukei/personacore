@@ -486,6 +486,19 @@ async fn the_character_endpoints_answer_as_documented() {
         StatusCode::OK,
     )
     .await;
+    // **複製の口**（作業単位 A-25 / ADR-0068）。応答は作成と同じ `CharacterView`。
+    call(
+        &server,
+        &spec,
+        Method::POST,
+        (
+            "/admin/characters/aoi/copies",
+            "/admin/characters/{handle}/copies",
+        ),
+        Some(json!({"handle": "aoi-copy", "display_name": "碧"})),
+        StatusCode::CREATED,
+    )
+    .await;
 
     let stats = (
         "/admin/characters/aoi/stats",

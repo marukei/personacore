@@ -35,6 +35,7 @@
 //! | `GET` | `/admin/characters` | キャラクターの一覧（**壊れた行を指し示す**） |
 //! | `PATCH` | `/admin/characters/{handle}` | 表示名・ペルソナ・形式指示の**部分更新**（尺度・走らせ方・**見いだす枠の数**・**しまう／戻す**も） |
 //! | `DELETE` | `/admin/characters/{handle}` | キャラクターの削除（**会話が無いか、しまってあるときだけ**。しまってあれば中身ごと） |
+//! | `POST` | `/admin/characters/{handle}/copies` | **設定を写して新しいキャラクターを作る**（ADR-0068 / 会話から育ったものは写さない。元は1行も変わらない） |
 //! | `PUT` | `/admin/characters/{handle}/stats` | 性格ステータスの**丸ごと置き換え** |
 //! | `GET` | `/admin/characters/{handle}/stats` | 性格ステータスの取得 |
 //! | `PUT` | `/admin/characters/{handle}/attributes` | キャラクター属性の**丸ごと置き換え** |
@@ -190,6 +191,25 @@ pub(super) struct CreateCharacterRequest {
     /// `ResponseLength::parse` を通す（範囲外・逆転は 400。片方だけは本文として読めず `invalid_body`）。
     #[serde(default)]
     response_length: Option<ResponseLengthRequest>,
+}
+
+/// **キャラクターの複製の要求**（[ADR-0068](../../docs/adr/0068-a-character-is-copied-to-start-over.md) §決定1 /
+/// 作業単位 A-25 / `POST /admin/characters/{handle}/copies`）。
+///
+/// **受けるのは新しい識別子と表示名だけ。** 写す設定を本文で上書きする口は作らない
+/// （変えたいなら、複製の後に `PATCH` / `PUT .../stats` で変える）。
+/// `deny_unknown_fields` なので、`stat_scale` などを書いた本文は 400 `invalid_body` になり、1行も作られない。
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CopyCharacterRequest {
+    /// **新しいキャラクターの識別子**（必須）。`Handle::parse` を通す —— 誤りは作成と同じ。
+    ///
+    /// **自動で番号を振らない**（ADR-0068 の「結果」）。付けるのは利用者。
+    handle: String,
+    /// 新しいキャラクターの表示名。**省くと元と同じ**（作成と違い、識別子では埋めない）。
+    /// `DisplayName::parse` を通す。
+    #[serde(default)]
+    display_name: Option<String>,
 }
 
 /// **返答の長さの目安の要求の形**（下限と上限の字数 / ADR-0065 §決定1）。作成と更新で共有する。
@@ -1736,6 +1756,62 @@ pub(super) async fn create_character(
     // 作成した行を読み直して返す（`created_at` は DB が書くため）。
     let character = find_character(&state, &handle).await?;
     tracing::info!(character = %handle, "キャラクターを作成しました");
+
+    Ok((StatusCode::CREATED, Json(CharacterView::from(character))))
+}
+
+/// `POST /admin/characters/{handle}/copies` — **設定を写して、新しいキャラクターを作る**
+/// （[ADR-0068](../../docs/adr/0068-a-character-is-copied-to-start-over.md) / 作業単位 A-25）。
+///
+/// 写すのは利用者が書いた設定だけで、会話から育ったもの（記憶・変容の票・取り決め・軸の候補・会話）は
+/// 写さない。表は `Store::copy_character` の doc。**応答は作成と同じ形**（201 の `CharacterView`）。
+///
+/// | 状態 | 応答 |
+/// |---|---|
+/// | 新しい識別子・表示名の形が不正、本文が読めない | 400（作成と同じコード） |
+/// | 元が無い | 404 `character_not_found` |
+/// | 新しい識別子が既にある | 409 `character_already_exists` |
+///
+/// **元がしまわれていても写せる**（新しいキャラクターはしまわれていない）。
+/// **元の行は1行も変わらない。** 1つのトランザクションで作るので、失敗したら何も残らない。
+#[utoipa::path(
+    post,
+    path = "/admin/characters/{handle}/copies",
+    summary = "Copy a character's settings into a new character",
+    tag = "characters",
+    params(("handle" = String, Path)),
+    request_body = CopyCharacterRequest,
+    responses(
+        (status = 201, body = CharacterView),
+        (status = "default", body = ErrorBody),
+    ),
+)]
+pub(super) async fn copy_character(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    // **`Json` は最後に置く**（本文を消費する抽出器は1つだけ、かつ末尾）。
+    body: Result<Json<CopyCharacterRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<CharacterView>), ApiError> {
+    let source = path_handle(path)?;
+    let Json(request) =
+        body.map_err(|rejection| ApiError::from_json_rejection(rejection, ENDPOINT))?;
+    // **検証を先に済ませる。** 1つでも不正なら DB に触れない（作成と同じ型を通す）。
+    let handle = Handle::parse(&request.handle)?;
+    let display_name = request
+        .display_name
+        .as_deref()
+        .map(DisplayName::parse)
+        .transpose()?;
+
+    state
+        .store()
+        .copy_character(&source, &handle, display_name.as_ref())
+        .await
+        .map_err(|err| classify_copy(&err))?;
+
+    // 作成した行を読み直して返す（`created_at` は DB が書くため / 作成と同じ）。
+    let character = find_character(&state, &handle).await?;
+    tracing::info!(source = %source, character = %handle, "キャラクターを複製しました");
 
     Ok((StatusCode::CREATED, Json(CharacterView::from(character))))
 }
@@ -3800,6 +3876,20 @@ fn classify_create(err: &StoreError) -> ApiError {
         return ApiError::character_already_exists();
     }
     internal(err, "キャラクターを作成できませんでした")
+}
+
+/// 複製のエラーを分類する（ADR-0068 §決定1）。
+///
+/// **元が無いのは 404、新しい識別子が既にあるのは 409**（作成と同じ `character_already_exists`）。
+/// 元が読めない（`InvalidStoredValue`）などは 500 —— 直してから写す（`Store::copy_character` の doc）。
+fn classify_copy(err: &StoreError) -> ApiError {
+    if err.is_unique_violation() {
+        return ApiError::character_already_exists();
+    }
+    match err {
+        StoreError::UnknownCharacter => ApiError::character_not_found(),
+        _ => internal(err, "キャラクターを複製できませんでした"),
+    }
 }
 
 /// 更新時のエラーを分類する。

@@ -11,12 +11,13 @@
 
 use chrono::{DateTime, Utc};
 use sqlx::Row;
+use sqlx::sqlite::SqliteRow;
 
 use super::{Store, StoreError};
 use crate::domain::{
-    AxisDiscoverySlots, Character, CharacterColumn, CharacterEntry, CharacterId, CharacterUpdate,
-    DisplayName, FieldUpdate, Handle, OutputFormat, Persona, ResponseLength, StatAlloc, StatAxis,
-    StatDriftMode, StatScale, UnreadableCharacter,
+    AttributeSet, AxisDiscoverySlots, Character, CharacterAttribute, CharacterColumn,
+    CharacterEntry, CharacterId, CharacterUpdate, DisplayName, FieldUpdate, Handle, OutputFormat,
+    Persona, ResponseLength, StatAlloc, StatAxis, StatDriftMode, StatScale, UnreadableCharacter,
 };
 
 /// **作るときに書ける任意の欄**（[`Store::create_character_with_settings`] / 作業単位 A-22a）。
@@ -45,7 +46,7 @@ pub struct CharacterSettings {
 ///
 /// **過去の書き手は全部 `DEFAULT 0` を通る**——`0015` の `ADD COLUMN` が既存の行を 0 で埋め、
 /// `create_character_with_drift_mode` の INSERT はこの列を書かない（既定の 0 が入る）。
-/// 書くのは [`UPDATE_CHARACTER`] だけで、値は `AxisDiscoverySlots` を通っている。
+/// 書くのは [`UPDATE_CHARACTER`] と、複製の [`INSERT_COPY`]（作業単位 A-25）だけで、値は `AxisDiscoverySlots` を通っている。
 /// **だから読み始めても既存の行のデコードは割れない**（CLAUDE.md §2 の ⚠）。
 /// **ただし上の注記と同じく、列を落とすとキャラクターを読む経路が全部止まる。**
 ///
@@ -61,7 +62,7 @@ pub struct CharacterSettings {
 ///
 /// **過去の書き手は全部 NULL を通る**——`0019` の `ADD COLUMN` は DEFAULT を持たず、
 /// 既存の INSERT（`create_character` / `create_character_with_drift_mode`）は NULL を渡す。
-/// 書くのは [`Store::create_character_with_settings`] と [`UPDATE_CHARACTER`] だけで、値は `ResponseLength` を通っている。
+/// 書くのは [`Store::create_character_with_settings`] と [`UPDATE_CHARACTER`] と、複製の [`INSERT_COPY`] だけで、値は `ResponseLength` を通っている。
 /// **だから読み始めても既存の行のデコードは割れない**（CLAUDE.md §2 の ⚠）。
 /// **ただし上の注記と同じく、列を落とすとキャラクターを読む経路が全部止まる。**
 const SELECT_ALL: &str = "SELECT id, handle, display_name, base_persona, output_format_instruction, \
@@ -74,6 +75,19 @@ const SELECT_ALL: &str = "SELECT id, handle, display_name, base_persona, output_
 const SELECT_BY_HANDLE: &str = "SELECT id, display_name, base_persona, \
      output_format_instruction, stat_scale, stat_drift_mode, axis_discovery_slots, created_at, \
      archived_at, response_length_min, response_length_max FROM character WHERE handle = ?";
+
+/// **複製で新しいキャラクターの行を作る**（[`Store::copy_character`] / ADR-0068 §決定2）。
+///
+/// 作成の INSERT（`create_character_with_settings`）と違い、**軸の発見の枠も書く**
+/// （作成は既定の 0 で作り、枠は `PATCH` でしか開けない。複製は元の枠を写す）。
+///
+/// **書かない列**: `id` / `created_at`（スキーマの DEFAULT）と `archived_at`
+/// （NULL のまま ＝ **新しいキャラクターはしまわれていない**）。
+/// 値はどれも、元の行を読み出しの検証に通したドメイン型から取る。
+const INSERT_COPY: &str = "INSERT INTO character \
+     (handle, display_name, base_persona, output_format_instruction, stat_scale, \
+      stat_drift_mode, axis_discovery_slots, response_length_min, response_length_max) \
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
 /// 識別子で id だけを引く。**完全一致**（`SELECT_BY_HANDLE` と同じ照合）。
 ///
@@ -597,51 +611,215 @@ impl Store {
         let Some(row) = row else {
             return Ok(None);
         };
-
-        let id: i64 = row.try_get("id").map_err(StoreError::Query)?;
-        let stored_display_name: String = row.try_get("display_name").map_err(StoreError::Query)?;
-        let stored_persona: String = row.try_get("base_persona").map_err(StoreError::Query)?;
-        let stored_format: Option<String> = row
-            .try_get("output_format_instruction")
-            .map_err(StoreError::Query)?;
-        // 理由は `list_characters` 側の同じ読み出しに書いてある。
-        let stored_stat_scale: i64 = row.try_get("stat_scale").map_err(StoreError::Query)?;
-        let stored_drift_mode: Option<String> =
-            row.try_get("stat_drift_mode").map_err(StoreError::Query)?;
-        let stored_slots: i64 = row
-            .try_get("axis_discovery_slots")
-            .map_err(StoreError::Query)?;
-        let stored_archived_at: Option<String> =
-            row.try_get("archived_at").map_err(StoreError::Query)?;
-        let stored_length = StoredResponseLength {
-            min: row
-                .try_get("response_length_min")
-                .map_err(StoreError::Query)?,
-            max: row
-                .try_get("response_length_max")
-                .map_err(StoreError::Query)?,
-        };
-        Ok(Some(Character {
-            id: CharacterId::from_row(id),
-            // WHERE で完全一致させているので、格納値は引数と同一。
-            handle: handle.clone(),
-            // **表示名は引数から作れない。** 格納値を検証して返す（`base_persona` と同じ）。
-            display_name: display_name_from_row(id, &stored_display_name)?,
-            // **`None` に潰さない。** 「存在しない」と返すと、作成し直そうとしたときに
-            // 409「既に存在します」と食い違い、原因に到達できなくなる（ADR-0004）。
-            base_persona: persona_from_row(id, &stored_persona)?,
-            output_format_instruction: output_format_from_row(id, stored_format.as_deref())?,
-            stat_scale: stat_scale_from_row(id, stored_stat_scale)?,
-            stat_drift_mode: stat_drift_mode_from_row(id, stored_drift_mode.as_deref())?,
-            axis_discovery_slots: axis_discovery_slots_from_row(id, stored_slots)?,
-            // **読めない1組を「未設定」に落とさない**（`CharacterColumn::ResponseLengthMin` の doc）。
-            response_length: response_length_from_row(id, stored_length)?,
-            created_at: row.try_get("created_at").map_err(StoreError::Query)?,
-            // **読めない時刻を「しまっていない」に落とさない**（`CharacterColumn::ArchivedAt` の doc）。
-            archived_at: archived_at_from_row(id, stored_archived_at.as_deref())?,
-        }))
+        character_from_row(handle, &row).map(Some)
     }
 
+    /// **キャラクターの設定を、新しい識別子の新しいキャラクターへ写す**
+    /// （[ADR-0068](../../docs/adr/0068-a-character-is-copied-to-start-over.md) / 作業単位 A-25 /
+    /// `POST /admin/characters/{handle}/copies`）。作った行の id を返す。
+    ///
+    /// # 写すもの・写さないもの（ADR-0068 §決定2）
+    ///
+    /// | 写す（利用者が書いた設定） | 写さない（会話から育ったもの・元の来歴） |
+    /// |---|---|
+    /// | 表示名（`display_name` で上書きできる）・人物の定義・出力形式の指示 | 会話・メッセージ・要約・挿絵 |
+    /// | 尺度・変容の走らせ方・軸の発見の枠・返答の長さの目安 | 記憶 |
+    /// | 性格値（**いまの軸と値**） | 変容の票と累積・取り決めとその履歴 |
+    /// | 属性（**いまの値**） | 軸の候補とその履歴・試用の票・発見の試み |
+    /// | | 属性の元の履歴・しまった時刻・外見のタグ |
+    ///
+    /// **新しいキャラクターはしまわれていない**（`archived_at` は書かない）。元がしまわれていても写せる。
+    ///
+    /// # **1つのトランザクションで行う**（途中で失敗したら1行も残らない）
+    ///
+    /// 元を読む → 新しい行を作る → 性格値を書く → 属性を書く、を `BEGIN IMMEDIATE` の中で行う。
+    /// **読んでから書く**形なので、素の `BEGIN` では昇格が `SQLITE_BUSY_SNAPSHOT` になる
+    /// （[`BEGIN_IMMEDIATE`] の doc）。**外部通信を待たない**（SQL しか呼ばない / CLAUDE.md 絶対制約）。
+    ///
+    /// **元の行は1行も変えない**（元に対しては読みしか走らない）。
+    ///
+    /// # 属性は既存の書き込み経路を通る（ADR-0028 §決定5 / ADR-0068 §決定4）
+    ///
+    /// 投影へ直に写さず、`replace_character_attributes` と同じ本体
+    /// （`store::attribute::write_character_attributes_in`）を通す。
+    /// **新しいキャラクターの属性の履歴は、複製で入れた値の追加から始まる。**
+    ///
+    /// # 元の読みは厳しい側（`find_character_by_handle` / `stat_allocs` / `character_attributes` と同じ）
+    ///
+    /// **元の行・性格値・属性のどれかが読めなければ `InvalidStoredValue` で止まる。**
+    /// 読めない値を写す（あるいは黙って落とす）と、壊れた行が2体に増えるか、
+    /// 何が落ちたのかが応答のどこにも出ない。直してから写す。
+    ///
+    /// **属性のキーが正規化すると同じ組（主語・キー）に重なっているのも、読めないものとして止める**
+    /// （ADR-0068 §決定4）。写せば新しい側の主キーの違反になり、入口が 409
+    /// `character_already_exists` と読み違える。見張り番は `tests/store_character_copy.rs::
+    /// attribute_keys_that_collide_after_normalising_stop_the_copy`。
+    ///
+    /// # 誤り
+    ///
+    /// | 状態 | 返すもの |
+    /// |---|---|
+    /// | 元が無い | `UnknownCharacter` |
+    /// | 新しい識別子が既にある | `Query`（UNIQUE 違反。[`StoreError::is_unique_violation`] が真。入口が 409 にする） |
+    /// | 元が読めない（正規化すると重なる属性のキーを含む） | `InvalidStoredValue` |
+    pub async fn copy_character(
+        &self,
+        source: &Handle,
+        new_handle: &Handle,
+        display_name: Option<&DisplayName>,
+    ) -> Result<CharacterId, StoreError> {
+        let mut tx = self
+            .pool
+            .begin_with(BEGIN_IMMEDIATE)
+            .await
+            .map_err(StoreError::Query)?;
+
+        // **元は同じトランザクションの中で読む。** 外で読むと、読んでから写すまでの間に
+        // 元が変わったり消えたりして、どの時点の設定を写したのかが決まらない。
+        let row = sqlx::query(SELECT_BY_HANDLE)
+            .bind(source.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(StoreError::Query)?;
+        let Some(row) = row else {
+            // 識別子はログにも出さない（`update_character` と同じ）。commit しないので何も残らない。
+            tracing::warn!("存在しないキャラクターの複製を拒否しました");
+            return Err(StoreError::UnknownCharacter);
+        };
+        let original = character_from_row(source, &row)?;
+
+        let rows = sqlx::query(SELECT_STAT_ALLOCS)
+            .bind(original.id.get())
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(StoreError::Query)?;
+        let allocs = stat_allocs_from_rows(original.id, &rows)?;
+        let attributes =
+            super::attribute::read_character_attributes_in(&mut tx, original.id).await?;
+        // **件数の上限を通った集合にしてから書く**（`AttributeSet` の doc）。
+        // 保存済みの行が上限を超えていれば（DB の直接編集でしか作れない）写さずに止める。
+        // **重なりの検査より先に置く** —— 下の線形の探索は「件数は上限までで小さい」ことを前提にしている。
+        let attributes = AttributeSet::parse(attributes).map_err(|_| {
+            tracing::warn!(
+                character_id = original.id.get(),
+                "属性の件数が上限を超えているキャラクターの複製を拒否しました。置き換えで直せます"
+            );
+            StoreError::InvalidStoredValue
+        })?;
+        // **正規化すると同じ組（主語・キー）になる行が重なっていたら止める**（ADR-0068 §決定4）。
+        // スキーマの主キーは生の綴りなので `"好物"` と `" 好物"` は同居できるが、読みは両方を
+        // `"好物"` に均す。そのまま写すと新しい側の主キーの違反になり、入口がそれを
+        // 409 `character_already_exists`（新しい識別子が既にある）と読み違える。
+        // 形は `stat_allocs_from_rows` が軸の重複を止めるのと同じ（全部と突き合わせる）。
+        if has_colliding_attribute(attributes.as_slice()) {
+            // キーも値もログに出さない（他の拒否と同じ。手掛かりは id）。
+            tracing::warn!(
+                character_id = original.id.get(),
+                "正規化すると同じになる属性のキーが重なっているキャラクターの複製を拒否しました。置き換えで直せます"
+            );
+            return Err(StoreError::InvalidStoredValue);
+        }
+
+        let display_name = display_name.unwrap_or(&original.display_name);
+        let done = sqlx::query(INSERT_COPY)
+            .bind(new_handle.as_str())
+            .bind(display_name.as_str())
+            .bind(original.base_persona.as_str())
+            .bind(
+                original
+                    .output_format_instruction
+                    .as_ref()
+                    .map(OutputFormat::as_str),
+            )
+            .bind(original.stat_scale.get())
+            .bind(original.stat_drift_mode.map(StatDriftMode::label))
+            .bind(original.axis_discovery_slots.get())
+            .bind(original.response_length.map(ResponseLength::min))
+            .bind(original.response_length.map(ResponseLength::max))
+            .execute(&mut *tx)
+            .await
+            .map_err(StoreError::Query)?;
+        let copied = CharacterId::from_row(done.last_insert_rowid());
+
+        write_stat_allocs_in(&mut tx, copied, &allocs).await?;
+        let written =
+            super::attribute::write_character_attributes_in(&mut tx, copied, &attributes).await?;
+
+        tx.commit().await.map_err(StoreError::Query)?;
+        written.report(copied, &attributes);
+        tracing::debug!(
+            source_id = original.id.get(),
+            character_id = copied.get(),
+            axes = allocs.len(),
+            "キャラクターを複製しました"
+        );
+        Ok(copied)
+    }
+}
+
+/// **同じ主語・同じキーの属性が2つ以上あるか**（[`Store::copy_character`] が写す前に見る）。
+///
+/// 読んだ属性はキーが正規化済みなので、ここで比べるのは正規化の後の綴り。
+/// 呼び出し側は件数の上限（`AttributeSet::parse`）を通した後に呼ぶ。件数は `AttributeSet::MAX_LEN` 以下と小さいので線形の探索で足りる
+/// （`stat_allocs_from_rows` の軸の重複と同じ判断）。
+fn has_colliding_attribute(attributes: &[CharacterAttribute]) -> bool {
+    attributes.iter().enumerate().any(|(index, attribute)| {
+        attributes[..index]
+            .iter()
+            .any(|kept| kept.subject == attribute.subject && kept.key == attribute.key)
+    })
+}
+
+/// 識別子で引いた1行（[`SELECT_BY_HANDLE`] の列）を [`Character`] に組み立てる。
+///
+/// [`Store::find_character_by_handle`] と [`Store::copy_character`] が通る。**どの列も検証する**
+/// （読めない値は `InvalidStoredValue`。読み方の理由は各 `*_from_row` の doc）。
+fn character_from_row(handle: &Handle, row: &SqliteRow) -> Result<Character, StoreError> {
+    let id: i64 = row.try_get("id").map_err(StoreError::Query)?;
+    let stored_display_name: String = row.try_get("display_name").map_err(StoreError::Query)?;
+    let stored_persona: String = row.try_get("base_persona").map_err(StoreError::Query)?;
+    let stored_format: Option<String> = row
+        .try_get("output_format_instruction")
+        .map_err(StoreError::Query)?;
+    // 理由は `list_characters` 側の同じ読み出しに書いてある。
+    let stored_stat_scale: i64 = row.try_get("stat_scale").map_err(StoreError::Query)?;
+    let stored_drift_mode: Option<String> =
+        row.try_get("stat_drift_mode").map_err(StoreError::Query)?;
+    let stored_slots: i64 = row
+        .try_get("axis_discovery_slots")
+        .map_err(StoreError::Query)?;
+    let stored_archived_at: Option<String> =
+        row.try_get("archived_at").map_err(StoreError::Query)?;
+    let stored_length = StoredResponseLength {
+        min: row
+            .try_get("response_length_min")
+            .map_err(StoreError::Query)?,
+        max: row
+            .try_get("response_length_max")
+            .map_err(StoreError::Query)?,
+    };
+    Ok(Character {
+        id: CharacterId::from_row(id),
+        // WHERE で完全一致させているので、格納値は引数と同一。
+        handle: handle.clone(),
+        // **表示名は引数から作れない。** 格納値を検証して返す（`base_persona` と同じ）。
+        display_name: display_name_from_row(id, &stored_display_name)?,
+        // **`None` に潰さない。** 「存在しない」と返すと、作成し直そうとしたときに
+        // 409「既に存在します」と食い違い、原因に到達できなくなる（ADR-0004）。
+        base_persona: persona_from_row(id, &stored_persona)?,
+        output_format_instruction: output_format_from_row(id, stored_format.as_deref())?,
+        stat_scale: stat_scale_from_row(id, stored_stat_scale)?,
+        stat_drift_mode: stat_drift_mode_from_row(id, stored_drift_mode.as_deref())?,
+        axis_discovery_slots: axis_discovery_slots_from_row(id, stored_slots)?,
+        // **読めない1組を「未設定」に落とさない**（`CharacterColumn::ResponseLengthMin` の doc）。
+        response_length: response_length_from_row(id, stored_length)?,
+        created_at: row.try_get("created_at").map_err(StoreError::Query)?,
+        // **読めない時刻を「しまっていない」に落とさない**（`CharacterColumn::ArchivedAt` の doc）。
+        archived_at: archived_at_from_row(id, stored_archived_at.as_deref())?,
+    })
+}
+
+impl Store {
     /// 表示名・ペルソナ・出力形式指示を**部分更新**する（ADR-0016 / 作業単位 0012a）。
     ///
     /// # **既存の行を `parse` せずに書く**（この関数の存在理由）
@@ -940,47 +1118,7 @@ impl Store {
             .begin_with(BEGIN_IMMEDIATE)
             .await
             .map_err(StoreError::Query)?;
-
-        // **行が無ければ検査しない。** 尺度が存在しないので突き合わせる相手が無く、
-        // `allocs` が空なら成功（DELETE の冪等性）、空でなければ続く INSERT が
-        // 外部キー違反で止める。**ここで `UnknownCharacter` を名乗らない**のは、
-        // 「宛先が無い」ことの報告を1箇所（外部キー）に保つため。
-        let stored_scale: Option<i64> = sqlx::query_scalar(SELECT_STAT_SCALE_BY_ID)
-            .bind(character_id.get())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(StoreError::Query)?;
-
-        if let Some(stored_scale) = stored_scale {
-            let scale = stat_scale_from_row(character_id.get(), stored_scale)?;
-            if allocs.iter().any(|alloc| alloc.value.scale() != scale) {
-                // **尺度も値もログに出さない**（他の拒否と同じ。手掛かりは id）。
-                tracing::warn!(
-                    character_id = character_id.get(),
-                    "保存されている尺度と違う尺度で作られた性格ステータスの値を拒否しました"
-                );
-                // commit しないので1行も書き換わらない。
-                return Err(StoreError::StatScaleMismatch);
-            }
-        }
-
-        sqlx::query("DELETE FROM stat_alloc WHERE character_id = ?")
-            .bind(character_id.get())
-            .execute(&mut *tx)
-            .await
-            .map_err(StoreError::Query)?;
-
-        for alloc in allocs {
-            sqlx::query("INSERT INTO stat_alloc (character_id, axis, value) VALUES (?, ?, ?)")
-                .bind(character_id.get())
-                .bind(alloc.axis.as_str())
-                // **尺度は書かない。** 尺度は `character` の列で、軸ごとには持たない。
-                .bind(alloc.value.get())
-                .execute(&mut *tx)
-                .await
-                .map_err(StoreError::Query)?;
-        }
-
+        write_stat_allocs_in(&mut tx, character_id, allocs).await?;
         tx.commit().await.map_err(StoreError::Query)?;
         tracing::debug!(
             character_id = character_id.get(),
@@ -1079,77 +1217,139 @@ impl Store {
             .fetch_all(&self.pool)
             .await
             .map_err(StoreError::Query)?;
+        stat_allocs_from_rows(character_id, &rows)
+    }
+}
 
-        let mut allocs = Vec::with_capacity(rows.len());
-        for row in rows {
-            let stored: String = row.try_get("axis").map_err(StoreError::Query)?;
-            // 軸名は保存時に正規化済み。直接編集された行は正規化して受理し、
-            // 正規化しても不正な値（制御文字入り等）は握り潰さずエラーにする。
-            // キャラクター識別子と違い軸は照合キーではないため、取りこぼすより正規化して返す方が安全。
-            let axis = StatAxis::parse(&stored).map_err(|_| StoreError::InvalidStoredValue)?;
+/// **性格ステータスの置き換えの本体**（[`Store::replace_stat_allocs`] と [`Store::copy_character`] が通る）。
+///
+/// 呼び出し側が `BEGIN IMMEDIATE` で開いたトランザクションの中で、尺度を読んで突き合わせ、
+/// 丸ごと消して入れ直す。commit は呼び出し側の仕事。理由と壊れ方は [`Store::replace_stat_allocs`] の doc。
+async fn write_stat_allocs_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    character_id: CharacterId,
+    allocs: &[StatAlloc],
+) -> Result<(), StoreError> {
+    // **行が無ければ検査しない。** 尺度が存在しないので突き合わせる相手が無く、
+    // `allocs` が空なら成功（DELETE の冪等性）、空でなければ続く INSERT が
+    // 外部キー違反で止める。**ここで `UnknownCharacter` を名乗らない**のは、
+    // 「宛先が無い」ことの報告を1箇所（外部キー）に保つため。
+    let stored_scale: Option<i64> = sqlx::query_scalar(SELECT_STAT_SCALE_BY_ID)
+        .bind(character_id.get())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(StoreError::Query)?;
 
-            // **正規化すると同じ軸になる行が2つ以上あれば、この読みは丸ごと止まる**
-            // （作業単位 B-19。理由と却下した案はこの関数の doc）。
-            //
-            // **`allocs` の全部と突き合わせる。** 直前の1行とだけ比べると、
-            // 間に別の軸を挟んだ重複（`ORDER BY rowid` は挿入順なので普通に起きる）を
-            // 見落とす。軸の件数は小さい（ADR-0024 §1）ので線形の探索で足りる
-            // ——集合を組むより**読んで分かる形**を選ぶ（`server::admin::unallocated_axes`
-            // と同じ判断）。
-            if allocs.iter().any(|kept: &StatAlloc| kept.axis == axis) {
-                // 軸名も値もログに出さない——**他の拒否（尺度不一致・孤児・範囲外）と
-                // 揃えた作法**であって、見張り番があるわけではない
-                // （絶対制約は「ログには出してよい」側。手掛かりは id）。
-                tracing::warn!(
-                    character_id = character_id.get(),
-                    "正規化すると同じになる性格ステータスの軸が複数あります。置き換えで直せます"
-                );
-                return Err(StoreError::InvalidStoredValue);
-            }
-
-            // **親の行が無ければ尺度が NULL になる**（`SELECT_STAT_ALLOCS` は `LEFT JOIN`）。
-            // 黙って読み飛ばさない——外部キーが無効な接続で作られた孤児を隠すことになる。
-            let stored_scale: Option<i64> = row.try_get("stat_scale").map_err(StoreError::Query)?;
-            let Some(stored_scale) = stored_scale else {
-                tracing::warn!(
-                    character_id = character_id.get(),
-                    "親のいない性格ステータスの行があります。データベースを直接確認してください"
-                );
-                return Err(StoreError::InvalidStoredValue);
-            };
-            let scale = stat_scale_from_row(character_id.get(), stored_scale)?;
-
-            // **`try_get::<u32>` にしない。** スキーマの CHECK は下限（0以上・整数型）しか
-            // 見ないため `4294967296` が格納されうる。`u32` で直接デコードすると
-            // `StoreError::Query(ColumnDecode ..)` になり、直上の軸名と分類が割れる
-            // （どちらも「DB 直接編集」由来）。ログを見た人がクエリ側を疑う遠回りを避ける。
-            let stored_value: i64 = row.try_get("value").map_err(StoreError::Query)?;
-            // **上側は `scale.value` と重なる。** `u32` に収まらない大きな値は
-            // 尺度（上限 100）にも収まらないので、そちら側では
-            // `try_from` を素通しにしても答えは変わらない（実測: `.or(Some(u32::MAX))` は等価）。
-            //
-            // **下側は重ならない。** 負の値を弾いているのは `try_from` **だけ**で、
-            // `StatScale::value` は `u32` しか受け取らないので**そこには届かない。**
-            // 負値を潰して受理すると（`stored_value.max(0)`）`-5` は `0` として読め、
-            // **値 0 の軸は `prompt` が丸ごと落とす**ので、その軸だけが静かに消える。
-            // 見張り番は `tests/store_character.rs::
-            // a_negative_stored_value_stops_the_read_instead_of_being_read_as_zero`。
-            let value = u32::try_from(stored_value)
-                .ok()
-                .and_then(|raw| scale.value(raw).ok())
-                .ok_or_else(|| {
-                    tracing::warn!(
-                        character_id = character_id.get(),
-                        "尺度に収まらない性格ステータスの値があります。置き換えで直せます"
-                    );
-                    StoreError::InvalidStoredValue
-                })?;
-            allocs.push(StatAlloc { axis, value });
+    if let Some(stored_scale) = stored_scale {
+        let scale = stat_scale_from_row(character_id.get(), stored_scale)?;
+        if allocs.iter().any(|alloc| alloc.value.scale() != scale) {
+            // **尺度も値もログに出さない**（他の拒否と同じ。手掛かりは id）。
+            tracing::warn!(
+                character_id = character_id.get(),
+                "保存されている尺度と違う尺度で作られた性格ステータスの値を拒否しました"
+            );
+            // commit しないので1行も書き換わらない。
+            return Err(StoreError::StatScaleMismatch);
         }
-
-        Ok(allocs)
     }
 
+    sqlx::query("DELETE FROM stat_alloc WHERE character_id = ?")
+        .bind(character_id.get())
+        .execute(&mut **tx)
+        .await
+        .map_err(StoreError::Query)?;
+
+    for alloc in allocs {
+        sqlx::query("INSERT INTO stat_alloc (character_id, axis, value) VALUES (?, ?, ?)")
+            .bind(character_id.get())
+            .bind(alloc.axis.as_str())
+            // **尺度は書かない。** 尺度は `character` の列で、軸ごとには持たない。
+            .bind(alloc.value.get())
+            .execute(&mut **tx)
+            .await
+            .map_err(StoreError::Query)?;
+    }
+    Ok(())
+}
+
+/// [`SELECT_STAT_ALLOCS`] の行を性格ステータスに組み立てる（[`Store::stat_allocs`] と [`Store::copy_character`] が通る）。
+///
+/// **1行壊れると丸ごと `InvalidStoredValue`**（理由は [`Store::stat_allocs`] の doc）。
+fn stat_allocs_from_rows(
+    character_id: CharacterId,
+    rows: &[SqliteRow],
+) -> Result<Vec<StatAlloc>, StoreError> {
+    let mut allocs = Vec::with_capacity(rows.len());
+    for row in rows {
+        let stored: String = row.try_get("axis").map_err(StoreError::Query)?;
+        // 軸名は保存時に正規化済み。直接編集された行は正規化して受理し、
+        // 正規化しても不正な値（制御文字入り等）は握り潰さずエラーにする。
+        // キャラクター識別子と違い軸は照合キーではないため、取りこぼすより正規化して返す方が安全。
+        let axis = StatAxis::parse(&stored).map_err(|_| StoreError::InvalidStoredValue)?;
+
+        // **正規化すると同じ軸になる行が2つ以上あれば、この読みは丸ごと止まる**
+        // （作業単位 B-19。理由と却下した案はこの関数の doc）。
+        //
+        // **`allocs` の全部と突き合わせる。** 直前の1行とだけ比べると、
+        // 間に別の軸を挟んだ重複（`ORDER BY rowid` は挿入順なので普通に起きる）を
+        // 見落とす。軸の件数は小さい（ADR-0024 §1）ので線形の探索で足りる
+        // ——集合を組むより**読んで分かる形**を選ぶ（`server::admin::unallocated_axes`
+        // と同じ判断）。
+        if allocs.iter().any(|kept: &StatAlloc| kept.axis == axis) {
+            // 軸名も値もログに出さない——**他の拒否（尺度不一致・孤児・範囲外）と
+            // 揃えた作法**であって、見張り番があるわけではない
+            // （絶対制約は「ログには出してよい」側。手掛かりは id）。
+            tracing::warn!(
+                character_id = character_id.get(),
+                "正規化すると同じになる性格ステータスの軸が複数あります。置き換えで直せます"
+            );
+            return Err(StoreError::InvalidStoredValue);
+        }
+
+        // **親の行が無ければ尺度が NULL になる**（`SELECT_STAT_ALLOCS` は `LEFT JOIN`）。
+        // 黙って読み飛ばさない——外部キーが無効な接続で作られた孤児を隠すことになる。
+        let stored_scale: Option<i64> = row.try_get("stat_scale").map_err(StoreError::Query)?;
+        let Some(stored_scale) = stored_scale else {
+            tracing::warn!(
+                character_id = character_id.get(),
+                "親のいない性格ステータスの行があります。データベースを直接確認してください"
+            );
+            return Err(StoreError::InvalidStoredValue);
+        };
+        let scale = stat_scale_from_row(character_id.get(), stored_scale)?;
+
+        // **`try_get::<u32>` にしない。** スキーマの CHECK は下限（0以上・整数型）しか
+        // 見ないため `4294967296` が格納されうる。`u32` で直接デコードすると
+        // `StoreError::Query(ColumnDecode ..)` になり、直上の軸名と分類が割れる
+        // （どちらも「DB 直接編集」由来）。ログを見た人がクエリ側を疑う遠回りを避ける。
+        let stored_value: i64 = row.try_get("value").map_err(StoreError::Query)?;
+        // **上側は `scale.value` と重なる。** `u32` に収まらない大きな値は
+        // 尺度（上限 100）にも収まらないので、そちら側では
+        // `try_from` を素通しにしても答えは変わらない（実測: `.or(Some(u32::MAX))` は等価）。
+        //
+        // **下側は重ならない。** 負の値を弾いているのは `try_from` **だけ**で、
+        // `StatScale::value` は `u32` しか受け取らないので**そこには届かない。**
+        // 負値を潰して受理すると（`stored_value.max(0)`）`-5` は `0` として読め、
+        // **値 0 の軸は `prompt` が丸ごと落とす**ので、その軸だけが静かに消える。
+        // 見張り番は `tests/store_character.rs::
+        // a_negative_stored_value_stops_the_read_instead_of_being_read_as_zero`。
+        let value = u32::try_from(stored_value)
+            .ok()
+            .and_then(|raw| scale.value(raw).ok())
+            .ok_or_else(|| {
+                tracing::warn!(
+                    character_id = character_id.get(),
+                    "尺度に収まらない性格ステータスの値があります。置き換えで直せます"
+                );
+                StoreError::InvalidStoredValue
+            })?;
+        allocs.push(StatAlloc { axis, value });
+    }
+
+    Ok(allocs)
+}
+
+impl Store {
     /// **DB にある全キャラクターの、性格の軸の本数の最大**（作業単位 B-60d-1 のレビュー）。
     ///
     /// 本文の数えた計画が、同じ上流で走る裏方の1要求分を差し引くときに使う

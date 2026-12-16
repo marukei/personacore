@@ -3,6 +3,7 @@
   import CharacterRepairForm from "./CharacterRepairForm.svelte";
   import {
     ApiRequestError,
+    copyCharacter,
     deleteCharacter,
     getDrift,
     getStats,
@@ -10,8 +11,10 @@
     updateCharacter,
     type CharacterListView,
     type CharacterView,
+    type CopyCharacterRequest,
     type StatsView,
   } from "./api";
+  import { HANDLE_EXAMPLE, HANDLE_RULES, labelOf } from "./characterEdit";
   import {
     activeCharacters,
     archivedCharacters,
@@ -117,6 +120,62 @@
   };
 
   let purging = $state<Purging | null>(null);
+
+  /**
+   * **複製して新しく始める**のダイアログ（作業単位 A-25 / ADR-0068 §決定5）。
+   *
+   * | 欄 | 何 |
+   * |---|---|
+   * | `source` | 複製の元（押した行のキャラクター） |
+   * | `handle` | 新しい識別子（**必須**。空のうちは送らない） |
+   * | `displayName` | 新しい表示名。**空なら送らない**（サーバが元と同じ表示名で作る） |
+   * | `restartStats` | 「続けて性格値を入れ直す」—— 複製の後に、新しいキャラクターの性格値の画面を開く |
+   * | `archiveSource` | 「元のキャラクターをしまう」—— **複製に成功してから**しまう（失敗したら送らない）。**しまった元からの複製では出さない**（しまう先が無い） |
+   * | `attempt` | ダイアログを開いた回の番号（`askCopy` が振る）。**応答が返ったとき、開いているダイアログがこの回のものかを見る** |
+   *
+   * **`deleting` / `purging` と別に持つ**（確認と同じ入れ物に入れると、どの行の何を訊いているのかが値から決まらない）。
+   * **`failure` をここに持つ**（別の行を開いた瞬間に前の行の失敗が消える / `Deleting` の doc と同じ理由）。
+   *
+   * # 送っている間は、どの行の「複製して新しく始める」も押せない（ADR-0068 §決定5）
+   *
+   * 押せると、送っている間に別の行のダイアログが開き、**遅れて返った応答がそのダイアログを閉じるか、
+   * 失敗の理由を書き込む**（帰属が壊れる）。防ぎは2つ —— ボタンを押せなくする（`copyLocked`）のと、
+   * 応答が返った後は `attempt` が一致するときだけ `copying` を書き換える（`confirmCopy`）。
+   * **2つ目は1つ目に隠れていて、画面から単独では観測できない**（押せないので別の回が開かない）。
+   */
+  type Copying = {
+    attempt: number;
+    source: CharacterView;
+    handle: string;
+    displayName: string;
+    restartStats: boolean;
+    archiveSource: boolean;
+    busy: boolean;
+    failure: string | null;
+  };
+
+  let copying = $state<Copying | null>(null);
+
+  /** ダイアログを開いた回の番号（`Copying` の `attempt`）。画面に出さないので `$state` にしない。 */
+  let copyAttempts = 0;
+
+  /** **複製を送っている間か**（どの行の「複製して新しく始める」も押せない / `Copying` の doc）。 */
+  const copyLocked = $derived(copying?.busy === true);
+
+  /**
+   * **複製の後の知らせ**（ダイアログを閉じた後に一覧の上に出す）。
+   *
+   * `archiveFailed` は「複製はできたが、元をしまえなかった」—— **作れたことと、しまえなかったことの両方を言う**
+   * （片方だけ言うと、作れていないように見えるか、しまえたように見える）。
+   * `restartStats` は「続けて性格値を入れ直す」を選んだか —— しまえなかったときは移らないので、
+   * **選んだときだけ**知らせに性格値の画面へのリンクを置く。
+   */
+  let copied = $state<{
+    handle: string;
+    source: string;
+    archiveFailed: string | null;
+    restartStats: boolean;
+  } | null>(null);
 
   /**
    * **しまう／戻すの失敗**（どの行の失敗かを持つ —— 別の行に出すと帰属が壊れる）。
@@ -306,6 +365,96 @@
     await load();
   }
 
+  /** 複製のダイアログを開く。**必ず作り直す**（前の行の入力と失敗を持ち越さない）。 */
+  function askCopy(character: CharacterView): void {
+    copyAttempts += 1;
+    copying = {
+      attempt: copyAttempts,
+      source: character,
+      handle: "",
+      displayName: "",
+      restartStats: false,
+      archiveSource: false,
+      busy: false,
+      failure: null,
+    };
+    copied = null;
+  }
+
+  function cancelCopy(): void {
+    copying = null;
+  }
+
+  /** 送れるか（**新しい識別子が空のうちは送らない**。形の検査はサーバに任せる）。 */
+  function canCopy(current: Copying): boolean {
+    return !current.busy && current.handle.trim() !== "";
+  }
+
+  /**
+   * 実際に複製する（ADR-0068 §決定5）。
+   *
+   * | 順 | 何 | 失敗したら |
+   * |---|---|---|
+   * | 1 | `POST .../copies` | ダイアログに理由を出して止まる。**元はしまわない** |
+   * | 2 | 「元をしまう」なら `PATCH` の `archived: true`（既存の「しまう」） | 作れたことと、しまえなかったことの両方を知らせる |
+   * | 3 | 「性格値を入れ直す」なら、新しいキャラクターの性格値の画面へ移る | —— |
+   *
+   * **しまうのは複製に成功してから**（失敗した複製の後に元をしまうと、続きをする相手が居なくなる）。
+   * 新しいキャラクターの識別子は**応答の値**を使う（打った綴りではなく、サーバが作った行のもの）。
+   */
+  async function confirmCopy(): Promise<void> {
+    const current = copying;
+    if (current === null || !canCopy(current)) {
+      return;
+    }
+    copying = { ...current, busy: true, failure: null };
+
+    const body: CopyCharacterRequest = { handle: current.handle };
+    if (current.displayName.trim() !== "") {
+      body.display_name = current.displayName;
+    }
+    // **応答が返った後は、開いているダイアログがこの回のものであるときだけ書き換える**（`Copying` の doc）。
+    const stillMine = (): boolean => copying?.attempt === current.attempt;
+
+    let created: CharacterView;
+    try {
+      created = await copyCharacter(current.source.handle, body);
+    } catch (failure) {
+      if (stillMine()) {
+        copying = { ...current, busy: false, failure: messageOf(failure) };
+      }
+      return;
+    }
+
+    let archiveFailed: string | null = null;
+    // **しまった元はしまわない**（選択肢を出していないので通常は `false`。値でも確かめる）。
+    if (current.archiveSource && current.source.archived_at === null) {
+      try {
+        await updateCharacter(current.source.handle, { archived: true });
+      } catch (failure) {
+        archiveFailed = messageOf(failure);
+      }
+    }
+    const mine = stillMine();
+    if (mine) {
+      copying = null;
+    }
+    copied = {
+      handle: created.handle,
+      source: current.source.handle,
+      archiveFailed,
+      restartStats: current.restartStats,
+    };
+
+    // **しまえなかったときは移らない** —— 知らせを読ませる（性格値の画面へは知らせのリンクから行ける）。
+    // **別の回のダイアログが開いていれば移らない**（移るとそのダイアログが黙って消える）。
+    if (mine && current.restartStats && archiveFailed === null) {
+      window.location.hash = hrefFor({ route: "stats", handle: created.handle });
+      return;
+    }
+    await load();
+  }
+
   void load();
 </script>
 
@@ -414,6 +563,128 @@
     </div>
   {/if}
 
+  <!--
+    **複製して新しく始める**（作業単位 A-25 / ADR-0068 §決定5）。**押した行の識別子を名乗る**（`data-confirm-copy`）。
+    写すのは設定・性格値・属性のいまの値だけで、会話・記憶・約束と決まり・変容の記録は写さない —— それを押す前に言う。
+  -->
+  {#if copying !== null}
+    <div class="confirm" data-confirm-copy={copying.source.handle}>
+      <p>
+        <strong>{copying.source.display_name}</strong>（<code>{copying.source.handle}</code
+        >）の設定を写して、新しいキャラクターを作ります。
+      </p>
+      <p class="muted">
+        写すのは設定・性格値・属性のいまの値だけです。会話・記憶・約束と決まり・性格値の変化の記録は写さず、新しいキャラクターは何も覚えていない状態から始まります。元のキャラクターは変わりません。
+      </p>
+      <label>
+        <span>新しい{labelOf("handle")}</span>
+        <input
+          name="copy_handle"
+          placeholder={HANDLE_EXAMPLE}
+          autocomplete="off"
+          spellcheck="false"
+          value={copying.handle}
+          disabled={copying.busy}
+          oninput={(event) => {
+            if (copying !== null) {
+              copying = { ...copying, handle: event.currentTarget.value, failure: null };
+            }
+          }}
+        />
+      </label>
+      <p class="hint" data-hint="copy_handle">{HANDLE_RULES}</p>
+      <label>
+        <span>{labelOf("display_name")}</span>
+        <input
+          name="copy_display_name"
+          placeholder={copying.source.display_name}
+          value={copying.displayName}
+          disabled={copying.busy}
+          oninput={(event) => {
+            if (copying !== null) {
+              copying = { ...copying, displayName: event.currentTarget.value, failure: null };
+            }
+          }}
+        />
+      </label>
+      <p class="hint" data-hint="copy_display_name">
+        省くと元と同じ表示名（{copying.source.display_name}）になります。
+      </p>
+      <label>
+        <input
+          type="checkbox"
+          name="copy_restart_stats"
+          checked={copying.restartStats}
+          disabled={copying.busy}
+          onchange={(event) => {
+            if (copying !== null) {
+              copying = { ...copying, restartStats: event.currentTarget.checked };
+            }
+          }}
+        />
+        続けて性格値を入れ直す（複製の後に、新しいキャラクターの性格値の画面を開きます）
+      </label>
+      <!--
+        **しまった元からの複製では出さない**（ADR-0068 §決定5）。元はもうしまってあるので、選ぶ意味が無い。
+        押せなくして残すより、欄ごと出さない方が「何かが選べない」と迷わせない。
+      -->
+      {#if copying.source.archived_at === null}
+        <label>
+          <input
+            type="checkbox"
+            name="copy_archive_source"
+            checked={copying.archiveSource}
+            disabled={copying.busy}
+            onchange={(event) => {
+              if (copying !== null) {
+                copying = { ...copying, archiveSource: event.currentTarget.checked };
+              }
+            }}
+          />
+          元のキャラクターをしまう（複製できたときだけしまいます。しまった一覧から戻せます）
+        </label>
+      {/if}
+      <div>
+        <button
+          type="button"
+          disabled={!canCopy(copying)}
+          onclick={() => void confirmCopy()}
+        >
+          複製する
+        </button>
+        <button type="button" disabled={copying.busy} onclick={cancelCopy}>
+          やめる
+        </button>
+      </div>
+      {#if copying.failure !== null}
+        <!-- **サーバが言ったことをそのまま出す**（削除の確認と同じ立場）。 -->
+        <p class="error" role="alert" data-copy-failure={copying.source.handle}>
+          複製できませんでした: {copying.failure}
+        </p>
+      {/if}
+    </div>
+  {/if}
+
+  {#if copied !== null}
+    {#if copied.archiveFailed === null}
+      <p role="status" data-copied={copied.handle}>
+        <code>{copied.source}</code> を複製して <code>{copied.handle}</code> を作りました。
+      </p>
+    {:else}
+      <!-- **作れたことと、しまえなかったことの両方を言う**（`copied` の doc）。 -->
+      <p class="error" role="alert" data-copied={copied.handle}>
+        <code>{copied.source}</code> を複製して <code>{copied.handle}</code> を作りましたが、元のキャラクターをしまえませんでした:
+        {copied.archiveFailed}
+        <!-- **「続けて性格値を入れ直す」を選んだときだけ**（選んだのに移らなかった分の導線 / `copied` の doc）。 -->
+        {#if copied.restartStats}
+          <a href={hrefFor({ route: "stats", handle: copied.handle })}>
+            {copied.handle} の性格値と変容へ
+          </a>
+        {/if}
+      </p>
+    {/if}
+  {/if}
+
   {#if listError !== null}
     <p class="error" role="alert">一覧を取得できませんでした: {listError}</p>
   {:else if list === null}
@@ -520,6 +791,18 @@
                 >
                   約束・決まり
                 </a>
+                <!--
+                  **複製して新しく始める**（作業単位 A-25 / ADR-0068 §決定5）。
+                  **ここでは作らない** —— ダイアログを開くだけ（`Copying` の doc）。
+                  **送っている間は押せない**（`copyLocked` / どの行も）。
+                -->
+                <button
+                  type="button"
+                  disabled={copyLocked}
+                  onclick={() => askCopy(character)}
+                >
+                  複製して新しく始める
+                </button>
                 <!--
                   **この行のキャラクターを渡す**（作業単位 D-7）。
                   **ここでは消さない** —— 確認を開くだけ（`Deleting` の doc）。
@@ -662,6 +945,17 @@
                   onclick={() => void setArchived(character.handle, false)}
                 >
                   戻す
+                </button>
+                <!--
+                  **しまった元からも複製できる**（ADR-0068 §1・§5 —— 元をしまってから複製し直せる）。
+                  上の一覧と同じ綴り・同じダイアログ。送っている間は押せない（`copyLocked`）。
+                -->
+                <button
+                  type="button"
+                  disabled={copyLocked}
+                  onclick={() => askCopy(character)}
+                >
+                  複製して新しく始める
                 </button>
                 <!-- **ここでは消さない** —— 確認を開くだけ（`Purging` の doc）。 -->
                 <button type="button" onclick={() => askPurge(character)}>

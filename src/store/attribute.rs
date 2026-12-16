@@ -19,6 +19,8 @@
 //! | 現在値 | **投影**。履歴の「いま」を写したもの。プロンプトが読むのはこちら |
 //!
 //! **書き込みの経路は [`Store::replace_character_attributes`] ひとつ。**
+//! 本体は [`write_character_attributes_in`] にあり、複製（`Store::copy_character` / ADR-0068 §決定4）も
+//! 自分のトランザクションの中でこの本体を通す —— 書く文は増えていない。
 //! 2箇所に同じ事実が載る形なので（CLAUDE.md「同じ発見を2箇所に書かない」）、
 //! **投影を導出のままに保つ見張り番**が要る——このファイルの
 //! `no_statement_outside_the_one_writer_touches_the_projection` が
@@ -287,65 +289,9 @@ impl Store {
             .begin_with(BEGIN_IMMEDIATE)
             .await
             .map_err(StoreError::Query)?;
-
-        let rows = sqlx::query(SELECT_ATTRIBUTES)
-            .bind(character_id.get())
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(StoreError::Query)?;
-        let current = projection_from_rows(&rows);
-
-        // **差分の取り方は `domain` の純粋関数。** ここで組み直さない。
-        let mut changes = attribute_changes(&current.readable, attributes.as_slice());
-        // **履歴に書けない組は落とす**（上の ⚠ / 修復を通すため）。
-        changes.retain(|change| !current.is_opaque(change.subject, &change.key));
-
-        for change in &changes {
-            sqlx::query(INSERT_REVISION)
-                .bind(character_id.get())
-                // **綴りは `store::memory` と共有する**（写しを作らない）。
-                .bind(subject_to_db(change.subject))
-                .bind(change.key.as_str())
-                .bind(change.before.as_ref().map(AttributeValue::as_str))
-                .bind(change.after.as_ref().map(AttributeValue::as_str))
-                .execute(&mut *tx)
-                .await
-                .map_err(StoreError::Query)?;
-        }
-
-        sqlx::query(DELETE_ATTRIBUTES)
-            .bind(character_id.get())
-            .execute(&mut *tx)
-            .await
-            .map_err(StoreError::Query)?;
-
-        for attribute in attributes.as_slice() {
-            sqlx::query(INSERT_ATTRIBUTE)
-                .bind(character_id.get())
-                // **綴りは `store::memory` と共有する**（写しを作らない）。
-                .bind(subject_to_db(attribute.subject))
-                .bind(attribute.key.as_str())
-                .bind(attribute.value.as_str())
-                .execute(&mut *tx)
-                .await
-                .map_err(StoreError::Query)?;
-        }
-
+        let written = write_character_attributes_in(&mut tx, character_id, attributes).await?;
         tx.commit().await.map_err(StoreError::Query)?;
-        tracing::debug!(
-            character_id = character_id.get(),
-            attributes = attributes.len(),
-            revisions = changes.len(),
-            "キャラクター属性を置き換えました"
-        );
-        if current.unreadable() > 0 {
-            // **格納値そのものはログにも出さない**（他の拒否と同じ。手掛かりは id と件数）。
-            tracing::warn!(
-                character_id = character_id.get(),
-                unreadable = current.unreadable(),
-                "読めない属性の行を置き換えました。その行の変更は履歴に残せません"
-            );
-        }
+        written.report(character_id, attributes);
         Ok(())
     }
 
@@ -447,46 +393,168 @@ impl Store {
             .fetch_all(&self.pool)
             .await
             .map_err(StoreError::Query)?;
-
-        let mut attributes = Vec::with_capacity(rows.len());
-        for row in rows {
-            let stored_subject: String = row.try_get("subject").map_err(StoreError::Query)?;
-            let Some(subject) = subject_from_db(&stored_subject) else {
-                // **格納値そのものはログにも出さない**（他の拒否と同じ。手掛かりは id）。
-                tracing::warn!(
-                    character_id = character_id.get(),
-                    "想定外の subject を持つ属性の行があります。置き換えで直せます"
-                );
-                return Err(StoreError::InvalidStoredValue);
-            };
-
-            let stored_key: String = row.try_get("key").map_err(StoreError::Query)?;
-            let key = AttributeKey::parse(&stored_key).map_err(|_| {
-                tracing::warn!(
-                    character_id = character_id.get(),
-                    "読み出せないキーを持つ属性の行があります。置き換えで直せます"
-                );
-                StoreError::InvalidStoredValue
-            })?;
-
-            let stored_value: String = row.try_get("value").map_err(StoreError::Query)?;
-            let value = AttributeValue::parse(&stored_value).map_err(|_| {
-                tracing::warn!(
-                    character_id = character_id.get(),
-                    "読み出せない値を持つ属性の行があります。置き換えで直せます"
-                );
-                StoreError::InvalidStoredValue
-            })?;
-
-            attributes.push(CharacterAttribute {
-                subject,
-                key,
-                value,
-            });
-        }
-
-        Ok(attributes)
+        attributes_from_rows(character_id, &rows)
     }
+}
+
+/// **置き換えの本体**（[`Store::replace_character_attributes`] と、複製 `Store::copy_character` の両方が通る）。
+///
+/// 呼び出し側が開いたトランザクションの中で、
+/// **現在の集合を読む → 差分を履歴へ追記する → 投影を差し替える**を行う。commit は呼び出し側の仕事。
+///
+/// # **書き込みの経路は1つのまま**（ADR-0028 §決定5 / ADR-0068 §決定4）
+///
+/// 複製（作業単位 A-25）は新しいキャラクターの属性を**この関数で**入れる。
+/// 投影へ直に写すと、新しいキャラクターの履歴が空のまま投影だけが埋まり、
+/// **「いまの値」を履歴が説明しなくなる。** この関数を通せば、新しいキャラクターの履歴は
+/// 「無かった → 複製の値」の追加から始まる（見張り番は `tests/store_character_copy.rs::
+/// the_attributes_go_through_the_one_writer_and_their_history_starts_at_the_copy`）。
+///
+/// **投影へ書く文は、このファイルの中で今までどおり2つだけ**（走査の見張り番は下の `tests`）。
+///
+/// トランザクションは**読んでから書く**形なので、呼び出し側は `BEGIN IMMEDIATE` で開くこと
+/// （[`BEGIN_IMMEDIATE`] の doc）。**外部通信を待たない**（SQL しか呼ばない）。
+pub(super) async fn write_character_attributes_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    character_id: CharacterId,
+    attributes: &AttributeSet,
+) -> Result<AttributesWritten, StoreError> {
+    let rows = sqlx::query(SELECT_ATTRIBUTES)
+        .bind(character_id.get())
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(StoreError::Query)?;
+    let current = projection_from_rows(&rows);
+
+    // **差分の取り方は `domain` の純粋関数。** ここで組み直さない。
+    let mut changes = attribute_changes(&current.readable, attributes.as_slice());
+    // **履歴に書けない組は落とす**（[`Store::replace_character_attributes`] の ⚠ / 修復を通すため）。
+    changes.retain(|change| !current.is_opaque(change.subject, &change.key));
+
+    for change in &changes {
+        sqlx::query(INSERT_REVISION)
+            .bind(character_id.get())
+            // **綴りは `store::memory` と共有する**（写しを作らない）。
+            .bind(subject_to_db(change.subject))
+            .bind(change.key.as_str())
+            .bind(change.before.as_ref().map(AttributeValue::as_str))
+            .bind(change.after.as_ref().map(AttributeValue::as_str))
+            .execute(&mut **tx)
+            .await
+            .map_err(StoreError::Query)?;
+    }
+
+    sqlx::query(DELETE_ATTRIBUTES)
+        .bind(character_id.get())
+        .execute(&mut **tx)
+        .await
+        .map_err(StoreError::Query)?;
+
+    for attribute in attributes.as_slice() {
+        sqlx::query(INSERT_ATTRIBUTE)
+            .bind(character_id.get())
+            // **綴りは `store::memory` と共有する**（写しを作らない）。
+            .bind(subject_to_db(attribute.subject))
+            .bind(attribute.key.as_str())
+            .bind(attribute.value.as_str())
+            .execute(&mut **tx)
+            .await
+            .map_err(StoreError::Query)?;
+    }
+
+    Ok(AttributesWritten {
+        revisions: changes.len(),
+        unreadable: current.unreadable(),
+    })
+}
+
+/// [`write_character_attributes_in`] が書いたものの数。**ログは commit の後に出す**ので、呼び出し側へ返す。
+#[derive(Debug, Clone, Copy)]
+pub(super) struct AttributesWritten {
+    /// 履歴に足した件数。
+    revisions: usize,
+    /// 投影にあった読めない行の数（その行の変更は履歴に残せない）。
+    unreadable: usize,
+}
+
+impl AttributesWritten {
+    /// commit の後のログ。**格納値そのものはログにも出さない**（他の拒否と同じ。手掛かりは id と件数）。
+    pub(super) fn report(self, character_id: CharacterId, attributes: &AttributeSet) {
+        tracing::debug!(
+            character_id = character_id.get(),
+            attributes = attributes.len(),
+            revisions = self.revisions,
+            "キャラクター属性を置き換えました"
+        );
+        if self.unreadable > 0 {
+            tracing::warn!(
+                character_id = character_id.get(),
+                unreadable = self.unreadable,
+                "読めない属性の行を置き換えました。その行の変更は履歴に残せません"
+            );
+        }
+    }
+}
+
+/// **そのキャラクターの属性を、呼び出し側のトランザクションの中で**読む（複製 `Store::copy_character` が使う）。
+///
+/// 読み方は [`Store::character_attributes`] と同じ（**1行壊れると丸ごと `InvalidStoredValue`**）。
+pub(super) async fn read_character_attributes_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    character_id: CharacterId,
+) -> Result<Vec<CharacterAttribute>, StoreError> {
+    let rows = sqlx::query(SELECT_ATTRIBUTES)
+        .bind(character_id.get())
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(StoreError::Query)?;
+    attributes_from_rows(character_id, &rows)
+}
+
+/// 投影の行を属性に組み立てる。**1行でも読めなければ丸ごと `InvalidStoredValue`**
+/// （[`Store::character_attributes`] の doc。[`projection_from_rows`] とは方針がわざと逆）。
+fn attributes_from_rows(
+    character_id: CharacterId,
+    rows: &[SqliteRow],
+) -> Result<Vec<CharacterAttribute>, StoreError> {
+    let mut attributes = Vec::with_capacity(rows.len());
+    for row in rows {
+        let stored_subject: String = row.try_get("subject").map_err(StoreError::Query)?;
+        let Some(subject) = subject_from_db(&stored_subject) else {
+            // **格納値そのものはログにも出さない**（他の拒否と同じ。手掛かりは id）。
+            tracing::warn!(
+                character_id = character_id.get(),
+                "想定外の subject を持つ属性の行があります。置き換えで直せます"
+            );
+            return Err(StoreError::InvalidStoredValue);
+        };
+
+        let stored_key: String = row.try_get("key").map_err(StoreError::Query)?;
+        let key = AttributeKey::parse(&stored_key).map_err(|_| {
+            tracing::warn!(
+                character_id = character_id.get(),
+                "読み出せないキーを持つ属性の行があります。置き換えで直せます"
+            );
+            StoreError::InvalidStoredValue
+        })?;
+
+        let stored_value: String = row.try_get("value").map_err(StoreError::Query)?;
+        let value = AttributeValue::parse(&stored_value).map_err(|_| {
+            tracing::warn!(
+                character_id = character_id.get(),
+                "読み出せない値を持つ属性の行があります。置き換えで直せます"
+            );
+            StoreError::InvalidStoredValue
+        })?;
+
+        attributes.push(CharacterAttribute {
+            subject,
+            key,
+            value,
+        });
+    }
+
+    Ok(attributes)
 }
 
 /// 投影の行を、差分に使える形へ均す。**読めない行があってもエラーにしない。**
