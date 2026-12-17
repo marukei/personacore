@@ -342,6 +342,20 @@ export interface CreateCharacterRequest {
 }
 
 /**
+ * `POST /admin/characters/{handle}/copies` の要求（`admin.rs` の `CopyCharacterRequest` /
+ * ADR-0068 §決定1 / 作業単位 A-25）。
+ *
+ * **受けるのは新しい識別子と表示名だけ。** 写す設定を上書きするキーは無い
+ * （`deny_unknown_fields` なので、混ぜると 400 になって1行も作られない）。
+ */
+export interface CopyCharacterRequest {
+  /** 新しいキャラクターの識別子（必須）。**作成と同じ規則**で、作成のときだけ決められる。 */
+  handle: string;
+  /** 新しいキャラクターの表示名。**省くと元と同じ**（作成と違い、識別子では埋めない）。 */
+  display_name?: string;
+}
+
+/**
  * `PATCH /admin/characters/{handle}` の要求（`admin.rs` の `UpdateCharacterRequest`）。
  *
  * # **キーの有無が意味を持つ**
@@ -2137,6 +2151,26 @@ export function createCharacter(
   body: CreateCharacterRequest,
 ): Promise<CharacterView> {
   return sendJson<CharacterView>("POST", "/admin/characters", body);
+}
+
+/**
+ * `POST /admin/characters/{handle}/copies` — **設定を写して新しいキャラクターを作る**
+ * （ADR-0068 / 作業単位 A-25）。応答は作成と同じ 201 と、作った行を読み直した姿。
+ *
+ * 写すのは設定・性格値・属性のいまの値だけで、会話・記憶・変容の票などは写さない。
+ * **元のキャラクターは変わらない**（しまうのは呼び出し側が、成功の後に `updateCharacter` で送る）。
+ *
+ * **`handle`（元）は必ずエスケープする**（`updateCharacter` と同じ理由）。
+ */
+export function copyCharacter(
+  handle: string,
+  body: CopyCharacterRequest,
+): Promise<CharacterView> {
+  return sendJson<CharacterView>(
+    "POST",
+    `/admin/characters/${encodeURIComponent(handle)}/copies`,
+    body,
+  );
 }
 
 /**

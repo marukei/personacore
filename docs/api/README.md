@@ -201,7 +201,7 @@ itself. It is served with `--no-ui` too, because it is part of the API, not of t
 carries the API version:
 
 ```
-x-personacore-api-version: 1.12
+x-personacore-api-version: 1.13
 ```
 
 That includes errors, 404 and 405 responses, the event stream and `/openapi.json`.
@@ -375,6 +375,7 @@ documentation for where each feature is switched off.
 | `POST /admin/characters` | Create a character (201) |
 | `PATCH /admin/characters/{handle}` | Change some fields, or archive or restore the character (`archived`). Fields you omit are unchanged; `null` clears `output_format_instruction`, `stat_drift_mode` and `response_length` and leaves the other fields unchanged |
 | `DELETE /admin/characters/{handle}` | Delete a character for good (204). Allowed when it has no conversation or when it is archived; otherwise refused with 409 |
+| `POST /admin/characters/{handle}/copies` | Create a new character from this character's settings (201). Nothing that grew out of its conversations is copied; see [Copying a character](#copying-a-character) |
 
 The **handle** (`handle`) is the identifier used in URLs and in `model`. It is fixed at
 creation and cannot be changed; it may not contain `@`. The **display name**
@@ -433,6 +434,33 @@ A character that has never had a conversation (not even an empty one left by a f
 with 409 and `error.code` `character_has_sessions`, and nothing is deleted.
 
 There is no route that deletes a single conversation.
+
+### Copying a character
+
+To start over with a character, copy its settings into a new character:
+`POST /admin/characters/{handle}/copies` with a body of `{"handle": "<new handle>"}`.
+`display_name` may be added to give the new character a different display name; when it is
+left out, the new character has the same display name as the original. No other fields are
+accepted (400 `invalid_body`): change the copy afterwards with `PATCH` or
+`PUT .../stats` if you want it to differ.
+
+The new character gets the original's current settings: `display_name`, `base_persona`,
+`output_format_instruction`, `stat_scale`, `stat_drift_mode`, `axis_discovery_slots`,
+`response_length`, the current stats (axes and values) and the current attributes. It does
+**not** get anything that grew out of the original's conversations: conversations and
+messages, memories, drift votes and accumulated pressure, promises and rules, proposed axes,
+or the history of attribute changes. The new character's attribute history starts with the
+copied values.
+
+The response is 201 with the new character, in the same shape as creating one. The new handle
+follows the same rules as when creating a character (400 for a handle that is not allowed,
+409 `character_already_exists` when it is taken); 404 `character_not_found` when the original
+does not exist. An archived character can be copied; the copy is not archived. The original is
+not changed in any way, and a failed copy leaves nothing behind. If a stored value of the
+original cannot be read (for example after the database was edited by hand), the copy is
+refused with 500 rather than copying the rest. To put the original away
+after copying it, archive it with `PATCH` as described above. There is an example in the
+[walkthrough](#walkthrough-with-curl).
 
 ## Personality stats and drift
 
@@ -930,7 +958,7 @@ header.
 
 ## Versioning and compatibility
 
-The current API version is `1.12`.
+The current API version is `1.13`.
 
 The API version is kept separately from the application version and is stated in the
 OpenAPI document (`info.version`) and in the `X-Personacore-Api-Version` header. The
@@ -966,6 +994,12 @@ segment (such as `v1`) into the paths under `/admin`.
   working; requests that reached personacore some other way (for example through another
   host name) may start to be refused within `1.x`. The `Host` / `Origin` checks were added
   this way.
+
+Changes in `1.13` (from `1.12`): a new route, `POST /admin/characters/{handle}/copies`, that
+creates a new character from a character's settings (see
+[Copying a character](#copying-a-character)). Its request takes `handle` and an optional
+`display_name`, and its response is the same as creating a character (201). It returns only
+errors that already existed. No other route changed.
 
 Changes in `1.12` (from `1.11`): `sampling` on the chat side (`main`) of a profile, in the
 profile list, in the response to a save and in a save request, can hold a new optional key,
@@ -1164,6 +1198,15 @@ appear a little later):
 
 ```sh
 curl -s "$BASE/admin/characters/aoi/memories"
+```
+
+**Copy the character to start over** (the copy `aoi-v2` gets the settings, stats and
+attributes, but not the conversations or memories):
+
+```sh
+curl -s -X POST "$BASE/admin/characters/aoi/copies" \
+  -H 'Content-Type: application/json' \
+  -d '{"handle": "aoi-v2"}'
 ```
 
 **Archive the character, then delete it for good** (this removes its conversations and

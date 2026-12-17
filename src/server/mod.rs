@@ -2308,6 +2308,11 @@ fn router(state: AppState, port: host_guard::ListeningPort) -> Router {
             "/admin/characters/{handle}",
             patch(admin::update_character).delete(admin::delete_character),
         )
+        // **複製**（ADR-0068 / 作業単位 A-25）。受けるのは `POST` だけ —— 複製は1回ごとに新しい行を作る。
+        .route(
+            "/admin/characters/{handle}/copies",
+            post(admin::copy_character),
+        )
         .route(
             "/admin/characters/{handle}/stats",
             put(admin::replace_stats).get(admin::get_stats),

@@ -22,6 +22,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   adoptAgreement,
+  copyCharacter,
   correctMemory,
   createAgreement,
   deleteCharacter,
@@ -236,6 +237,18 @@ describe("約束・決まりの4本（作業単位 A-12a）", () => {
     await rejectAgreement(HOSTILE, 32);
     expect(urls).toHaveLength(1);
     expectContained(urls[0] as string, "/agreements/32/rejection");
+  });
+});
+
+describe("複製（作業単位 A-25）", () => {
+  /**
+   * **元の識別子は経路から入る。** 符号化を外すと `/admin/characters/../x y%z/copies` が組み上がり、
+   * **指したつもりのない資源へ `POST` が飛ぶ。** 新しい識別子は本文に載るので、パスには入らない。
+   */
+  it("複製の元の識別子を符号化する", async () => {
+    await copyCharacter(HOSTILE, { handle: "mio-v2" });
+    expect(urls).toHaveLength(1);
+    expectContained(urls[0] as string, "/copies");
   });
 });
 

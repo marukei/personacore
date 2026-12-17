@@ -105,6 +105,33 @@ export const LIMITS = {
 /** 上限を持つ欄。 */
 export type LimitedField = keyof typeof LIMITS;
 
+/**
+ * **識別子の欄の説明**（作業単位 D-14 で `CharacterForm.svelte` に書き、作業単位 A-25 でここへ移した）。
+ *
+ * **使える文字の列挙は `Handle::ALLOWED_CHARACTERS` の写しである**（判定には使わない、読ませるだけの写し）。
+ * 識別子を決める画面は2つある —— 新規作成（`CharacterForm.svelte`）と、複製のダイアログ
+ * （`CharacterList.svelte` / ADR-0068 §決定5）。**どちらもこの1つを描く**（画面ごとに写すと、片方だけが古びる）。
+ *
+ * 写し元を読む見張り番は `tests/character-form-examples.test.ts`（描かれた説明から文字の集合を読み、
+ * `src/domain/character.rs` と突き合わせる）。**綴りを変えるときは、その読み方で読める形のまま変えること**
+ * （範囲 `a〜z` と、1文字の引用 `「-」` だけを読む）。
+ *
+ * 「下の表示名」と言うので、**描く画面は識別子の欄の下に表示名の欄を置くこと。**
+ */
+export const HANDLE_RULES =
+  "英小文字（a〜z）・数字（0〜9）・「-」・「_」だけが使えます。会話の送り先や URL に使われます。日本語の名前は、下の表示名に書いてください。作成のときだけ決められます（後から変えられません）。";
+
+/** **識別子の記入例**（`placeholder`）。新規作成と複製のダイアログで同じ値を見せる。 */
+export const HANDLE_EXAMPLE = "aoi";
+
+/**
+ * **表示名の記入例**（`placeholder`）。新規作成のフォーム（`CharacterForm.svelte`）だけが使う。
+ *
+ * 複製のダイアログ（`CharacterList.svelte`）はこの値を使わず、**元のキャラクターの表示名**を
+ * `placeholder` に出す —— 表示名を省くと元と同じ表示名で作られるので、省いたときになる値を見せる。
+ */
+export const DISPLAY_NAME_EXAMPLE = "葵";
+
 /** 欄の見出し。**画面とメッセージで同じ綴りを使う**（写しを増やさない）。 */
 export function labelOf(field: LimitedField): string {
   switch (field) {

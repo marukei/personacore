@@ -192,7 +192,12 @@ const STABILITY_EXTENSION: &str = "x-personacore-stability";
 /// 使い手が `sampling` を送ると、手で書いた `end_token_bias` は消える —— 読んでから丸ごと送る。英語のガイド）。
 /// 保存の 422 の `key` / `reason` の値は増えていない（`sampling` / `sampling_unusable` / `unknown_sampling_key` / `main_face_only`）。
 /// chat の要求の形は変わらない（`logit_bias` は personacore が上流へ送る欄で、API の欄ではない）。
-pub const API_VERSION: &str = "1.12";
+///
+/// **`1.13`**（作業単位 A-25 / ADR-0068 §決定1）: 新しい口 `POST /admin/characters/{handle}/copies`
+/// （設定を写して新しいキャラクターを作る。依頼は `handle` と任意の `display_name`、応答は作成と同じ 201 の `CharacterView`）。
+/// 失敗の形は既にあるものだけ（400 の識別子・表示名の理由と `invalid_body`、404 `character_not_found`、
+/// 409 `character_already_exists`）。口の追加なので小さい側。既存の口の形は変えていない。
+pub const API_VERSION: &str = "1.13";
 
 /// **ルータに届いた要求への全部の応答に付ける、API の版のヘッダの名前**
 /// （HTTP では大文字小文字を区別しない。仕様書の `headers` の鍵もこの綴り）。
@@ -291,6 +296,7 @@ impl ToSchema for OpenApiDocument {
         listening_port::save_listening_port,
         admin::list_characters,
         admin::create_character,
+        admin::copy_character,
         admin::update_character,
         admin::delete_character,
         admin::replace_stats,
@@ -1289,10 +1295,10 @@ mod tests {
         let routes = routes_in(include_str!("mod.rs"));
         assert_eq!(
             routes.len(),
-            31,
+            32,
             "前提: 走査がルート表を読めていること（2026-09-30 は 22。作業単位 A-12a で取り決めの4つを足して 26、\
              A-12c-1 で提案の採否の2つを足して 28、B-66 で上流へいま照会する口を足して 29、\
-             F-12a で待ち受けのポートの2つを足して 31 / 数えたのは走査の外）: {routes:?}"
+             F-12a で待ち受けのポートの2つを足して 31、A-25 で複製の口を足して 32 / 数えたのは走査の外）: {routes:?}"
         );
         assert_eq!(routes, documented_operations(&document()));
     }
@@ -1380,6 +1386,7 @@ mod tests {
             listening_port::__path_save_listening_port,
             admin::__path_list_characters,
             admin::__path_create_character,
+            admin::__path_copy_character,
             admin::__path_update_character,
             admin::__path_delete_character,
             admin::__path_replace_stats,
@@ -1890,6 +1897,8 @@ mod tests {
         ("ChunkDelta", "content"),
         ("CorrectMemoryRequest", "category"),
         ("CorrectMemoryRequest", "content"),
+        ("CopyCharacterRequest", "display_name"),
+        ("CopyCharacterRequest", "handle"),
         ("CorrectionView", "character"),
         ("CreateAgreementRequest", "content"),
         ("CreateCharacterRequest", "base_persona"),
@@ -2053,6 +2062,7 @@ mod tests {
         let document = document();
         for name in [
             "CreateCharacterRequest",
+            "CopyCharacterRequest",
             "UpdateCharacterRequest",
             "ResponseLengthRequest",
             "ReplaceStatsRequest",

@@ -126,7 +126,7 @@ import {
   type WireField,
 } from "./support/rust-wire";
 
-/** `admin.rs` と `api.ts` の両方にあり、綴りも同じもの。**この 43 個を突き合わせる。** */
+/** `admin.rs` と `api.ts` の両方にあり、綴りも同じもの。**この 44 個を突き合わせる。** */
 const MIRRORED = [
   "CharacterListView",
   "CharacterView",
@@ -176,6 +176,8 @@ const MIRRORED = [
   // **提案を採る・捨てるの2つ**（作業単位 A-12c-1 で足し、A-12c-2 で写した。それまでは `NOT_MIRRORED` に居た）。
   "AdoptAgreementRequest",
   "AgreementRejectedView",
+  // **複製の要求**（作業単位 A-25 / ADR-0068。サーバと画面を同じ単位で足した）。
+  "CopyCharacterRequest",
 ] as const;
 
 /**

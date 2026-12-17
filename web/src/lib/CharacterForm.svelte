@@ -8,6 +8,9 @@
     type CharacterView,
   } from "./api";
   import {
+    DISPLAY_NAME_EXAMPLE,
+    HANDLE_EXAMPLE,
+    HANDLE_RULES,
     LIMITS,
     buildCreate,
     buildUpdate,
@@ -265,7 +268,7 @@
       <span>{labelOf("handle")}</span>
       <input
         name="handle"
-        placeholder="aoi"
+        placeholder={HANDLE_EXAMPLE}
         bind:value={draft.handle}
         disabled={saving}
       />
@@ -285,6 +288,7 @@
       （範囲 `a〜z` と、1文字の引用 `「-」` だけを読む）、`src/domain/character.rs` と突き合わせる。
       **綴りを変えるときは、その読み方で読める形のまま変えること。**
       **この画面の他の場所で、同じ文字を列挙しないこと**（同じ見張り番が「一度だけ」を見ている）。
+      **文面は `characterEdit.ts` の `HANDLE_RULES`**（作業単位 A-25 で移した。複製のダイアログも同じ1つを描く）。
 
       **⚠ 出典（ADR の番号）を画面に書かないこと**（作業単位 F-8）。
       **識別子が不変であることの決定は ADR-0016 §1**——
@@ -292,16 +296,14 @@
       **画面は利用者に向けて書く**（見張り番は `tests/screen-wording.test.ts` と
       `tests/character-form.test.ts` の「画面が利用者の言葉で話す」）。
     -->
-    <p class="hint" data-hint="handle">
-      英小文字（a〜z）・数字（0〜9）・「-」・「_」だけが使えます。会話の送り先や URL に使われます。日本語の名前は、下の表示名に書いてください。作成のときだけ決められます（後から変えられません）。
-    </p>
+    <p class="hint" data-hint="handle">{HANDLE_RULES}</p>
   {/if}
 
   <label>
     <span>{labelOf("display_name")}</span>
     <input
       name="display_name"
-      placeholder="葵"
+      placeholder={DISPLAY_NAME_EXAMPLE}
       bind:value={draft.display_name}
       disabled={saving}
     />

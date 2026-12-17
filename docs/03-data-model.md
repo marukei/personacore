@@ -18,7 +18,7 @@ SQLite 単一ファイル。将来 `sqlite-vec` でベクトル検索を同一DB
 | `output_format_instruction` | 台詞 / 地の文の形式指示。キャラごとに変えられるようにする |
 | `stat_scale` | **性格ステータスの尺度**（値の上端）。既定 `10` / 範囲 `1`〜`100`（[ADR-0015](adr/0015-stat-scale-per-character.md)）。**キャラごとに変えられる** |
 | `stat_drift_mode` | **変容の走らせ方**（`off` / `shadow` / `on`）。**NULL は未設定＝起動時の既定（`PERSONACORE_STAT_DRIFT`）に従う**（[ADR-0045](adr/0045-drift-mode-per-character.md)）。キャラクターの値が既定に勝つ。**プロンプトには載らない** |
-| `axis_discovery_slots` | **見いだす枠の数 `m`**（0〜4・**既定 0 ＝見いださない**。[ADR-0046](adr/0046-drift-proposes-new-axes.md) §決定1）。0 のキャラクターには軸の候補が1件も作れない。**プロンプトには載らない**。書くのは `PATCH` だけ（範囲外は 400） |
+| `axis_discovery_slots` | **見いだす枠の数 `m`**（0〜4・**既定 0 ＝見いださない**。[ADR-0046](adr/0046-drift-proposes-new-axes.md) §決定1）。0 のキャラクターには軸の候補が1件も作れない。**プロンプトには載らない**。書くのは `PATCH`（範囲外は 400）と複製（元の値を写す。[ADR-0068](adr/0068-a-character-is-copied-to-start-over.md)）だけ |
 | `created_at` | |
 | `archived_at` | **しまった時刻。NULL はしまっていない**（[ADR-0049](adr/0049-deleting-characters-and-conversations.md) §決定1）。しまったキャラクターは `GET /v1/models` と画面の一覧に出ず、chat は 409。**中身は変えない**ので戻せる。**しまってあれば `DELETE` で会話ごと消える**（カスケード）。書くのは `PATCH` の `archived` だけ。**プロンプトには載らない** |
 | `response_length_min` / `response_length_max` | **返答の長さの目安**（下限と上限の字数。[ADR-0065](adr/0065-the-response-length-target-is-a-character-field.md) §決定1）。**2列で1組**: 両方 NULL（未設定）か、両方が整数で 1 ≤ 下限 ≤ 上限 ≤ 9999（CHECK）。未設定ならプロンプトは1バイトも変わらない。設定されていれば本文の system の最後に指示行を1行載せる（`ja` の束の文に漢数字を差し込む / `src/prompt/response_length.rs`）。**削れない枠に載る**ので上限を持つ（最悪ケースの見張り番は `every_field_at_its_limit_still_fits_the_default_budget`）。1組が読めなければ一覧は2列とも指し示す |
@@ -194,7 +194,7 @@ enum やスキーマで軸を固定すると、実験のたびにマイグレー
 （変容が本文に出ない決定と同じ形 / [ADR-0024](adr/0024-stat-drift.md) §9。あちらには票の表がある）。
 
 > **⚠ 提案を出すサブ LLM はまだ無い**（[ADR-0028](adr/0028-attributes-that-change.md) は
-> 決定3〜7 の「形」だけを採用した）。**いま書き手は人（`PUT .../attributes`）だけである。**
+> 決定3〜7 の「形」だけを採用した）。**いま書き手は人（`PUT .../attributes` と複製。[ADR-0068](adr/0068-a-character-is-copied-to-start-over.md) §4）だけである。**
 
 #### 追記のみ。書き込みの経路は1つ
 
