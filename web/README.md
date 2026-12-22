@@ -32,6 +32,11 @@ Svelte 5 + Vite 8 + TypeScript 7。**なぜこの組み合わせかは
 GitHub の依存グラフは先頭の文書しか読まないので（その形の lockfile を持つ公開リポジトリの SBOM で確認）、
 画面の依存に脆弱性が出ても Dependabot の警告が届かなくなる。
 **版を上げたら、`pnpm-lock.yaml` が `---` で始まっていないことを確かめる。**
+11 でも、`package.json` に `devEngines.packageManager` を書くか `configDependencies` を足すと、同じ文書ができる。
+
+依存の脆弱性は、Dependabot とは別に `.github/workflows/audit.yml` が毎日 `pnpm audit` で調べる。
+こちらは2文書の lockfile も読める（2026-12-22 に脆弱な版を含む lockfile を pnpm 12.29.0 で調べて確認）。
+12 へ上げる条件と残りの作業は marukei/personacore#93 にある。
 
 > **⚠ 2026-08-26 まで、この機の `npm` は壊れていた**
 > （`Class extends value undefined is not a constructor or null`）。**いまは直っている。**
