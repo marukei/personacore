@@ -181,8 +181,8 @@ cargo fmt --all
 - **作業単位は GitHub Issue で開き、閉じるキーワードを持つコミットか PR で閉じる**（[ADR-0043](docs/adr/0043-work-units-open-and-close-as-issues.md) / 2026-09-18。公開の後の書き方は下の「公開の後の運用」）。
   **Issue の無い作業単位を作業者に出さない。** 開いているものの一覧は `gh issue list` が正で、
   `docs/06-roadmap.md` には新しい行を足さない（順番と理由だけ）。レビューの穴は決定なら ADR、そうでなければ Issue のコメントへ。
-- **実装本体を自分で書かない。** 実装は作業者に委譲する。
-  （設定ファイル・ドキュメント・1〜2行の自明な修正は司令塔が直接行ってよい）
+- 作業単位の実装は作業者に委譲する。設定ファイル・ドキュメントと、数回の編集で終わる
+  仕様の明確な修正は、司令塔が直接行ってよい（レビュアーには同じように通す）。
 - 作業者の成果を**必ずレビュアーに通してから**完了とする。
 - レビュアーの指摘は司令塔が採否を判断する。却下する場合は理由を残す。
 
@@ -219,8 +219,16 @@ cargo fmt --all
 - 置き換えた箇所が1つかを確かめ（Edit は一意でなければ失敗する）、変異後のソースを目で見る。**`Compiling personacore` は合否の代わりにならない**（置換が起きていなくても出ることがあり、doc だけの変異では出ない）。門が止めたら、まず自分の探し方（コメント内の綴りに当たっていないか）を疑う。
 - 変異の定義（どのファイルの何を何に変えたか）をログの隣にファイルで残す。`%TEMP%` は次のセッションで消えるので、残す先は `<measurements>\`。**その回に自分で定義して測った変異だけを権威にする。**
 - `cargo test --no-fail-fast` で回し、**合否は終了コードで判定する**（テストバイナリごと落ちるクラッシュは failed に数えられない）。`--no-fail-fast` はコンパイルエラーには効かないので、型で止める変異は `--lib` / `--test <名前>` ごとに回す。
-- 変異は直列で回す。並べると偽の「失敗 0」も、変異と無関係な赤も出る。赤はテスト名まで見る。機が飽和したときに出る既知の揺れ: `a_ghost_row_no_longer_blocks_creating_the_same_handle`（`WSAENOBUFS`）、`the_explicit_context_setting_survives_the_real_bind`（502/503）、`tests/server_stat_drift.rs` の `PoolTimedOut`（まとめて落ちる）、`tests/store_session.rs` の `PoolTimedOut`（接続で 32 本まとめて。2026-09-26 に全体の実行で1回、単独と再実行では緑。Rust を変えていないマージの後）、`tests/store_schema.rs` の `PoolTimedOut`（2本。A-9b の変異の回 / 2026-09-27）、`tests/server_chat.rs` の `concurrent_turns_on_the_same_session_are_written_indivisibly` が 34 件中 8 件だけ書く（往復が丸ごと落ちる形＝保存が `busy_timeout` に当たった。原子性の崩れなら半端な件数になる / A-9b の変異の回・1回）、`tests/upstream_launch.rs` の `a_second_switch_while_one_is_running_is_refused`（「待ち受けを 300 回待っても始まらなかった」。そのバイナリが普段の 21 秒でなく 1035 秒かかった回 / 2026-09-27）、~~`the_unset_extraction_client_shares_the_body_clients_connection_pool`（3/4）~~（揺れではなく、裏方の枠が1本であることを見落としたテストの前提の誤りだった。marukei/personacore#42 で直した）、`tests/upstream_profile_editor.rs` を 12 本同時に走らせたときの 55〜60 秒の停止（最初の1本の OS のファイル呼び出しで止まる。原因は未特定、テストの依頼の上限 120 秒で吸収。F-4b-3）、`tests/upstream_launch.rs` の偽 llama を待つテスト（`a_list_the_launching_face_cannot_read_yet_…` の前提の assert / `an_upstream_that_names_another_model_is_reported_as_failed` の「300 回待っても failed にならなかった（いま null）」。各1回、全体の実行か他の変異検査と重なったときだけ。B-51 / F-4f）、lib の `server::axis_discovery::tests` / `server::axis_trial::tests`（`t_votes_decide_the_trial_and_the_verdict_is_appended` 等）の `DB を開けること: Migrate(Execute(PoolTimedOut))`（O-5 のレビュー・B-59 の全体の実行で各1回。単独と `--lib` の回し直しでは緑 / 2026-10）。2026-10-22 に、GPU の測定と重なった全体の実行で次の揺れが各1回出た（どれも単独では緑）: lib の `server::extract::tests::the_test_only_entry_points_hand_back_what_production_sends` の `Connect(PoolTimedOut)`（A-12a のマージ後）、`tests/upstream_cli.rs` の「待ち受けの行を 300 回待っても読めなかった」と「main が 300 回待っても ready にならなかった（いま "failed"）」、`tests/upstream_launch.rs` の `a_child_that_exits_on_its_own_is_reported_as_failed`（「failed にならなかった（いま null）」）。ほかに `tests/store_attribute.rs` の `PoolTimedOut` も、2026-10 の全体の実行で出ている。2026-11-02 には web の `tests/chat-view-body-face.test.ts` の「止めている間は短い間隔、止めていない間は長い間隔で読み直す」が、cargo の全体の実行と重なった `pnpm test` で1回落ちた（`expected 6 to be greater than 6`。読み直しの回数を数えるタイミング。単独と再実行では緑 / A-13a-2 の是正の回）。
-- 変異は複製ツリーで行う。リポジトリ根の形で丸ごと写し（`web/` だけ・Rust だけでは無関係なテストが落ちる）、置き場所は短いパス（`%TEMP%\pc<単位>-<agentId>\t`。長いと rustc が `0xc0000409` で落ちる）。`.git` は写さない（ワークツリーの `.git` はファイルなので `/XF .git` も要る）。**ただし `tests/issue_references.rs` / `tests/private_spellings.rs` / `tests/hashed_spellings.rs` は `git ls-files` を読み、`upstream_cli` の版のテストはコミットを読む**ので、全体を回す複製では、その中で使い捨てに `git init` し、元のツリーの `git ls-files` の一覧だけを `git add -f --pathspec-from-file` で載せて1つコミットする（B-61 の変異の回 / 2026-11-05。手順は `<measurements>\b61-aad4a70cc7b21c2cc\MUTATIONS.md`）。`web/node_modules` は写さず `pnpm install --frozen-lockfile`。復元の権威は `git archive HEAD` を展開したツリー。終わったら消す（1つ 7〜8GB）。道具とログは自分の agentId を含む名前の下に置く（`/tmp` と scratchpad 直下は共有）。
+- 変異は直列で回す。並べると偽の「失敗 0」も、変異と無関係な赤も出る。赤はテスト名まで見る。次の赤は機が飽和したときの既知の揺れなので、単独で回し直して判断する:
+  - `PoolTimedOut`: `tests/server_stat_drift.rs`、`tests/store_session.rs`、`tests/store_schema.rs`、`tests/store_attribute.rs`、lib の `server::axis_discovery::tests` / `server::axis_trial::tests` / `server::extract::tests::the_test_only_entry_points_hand_back_what_production_sends`
+  - `WSAENOBUFS`: `a_ghost_row_no_longer_blocks_creating_the_same_handle`
+  - 502/503: `the_explicit_context_setting_survives_the_real_bind`
+  - 「300 回待っても…」: `tests/upstream_launch.rs`（`a_second_switch_while_one_is_running_is_refused`、`an_upstream_that_names_another_model_is_reported_as_failed`、`a_child_that_exits_on_its_own_is_reported_as_failed`）、`tests/upstream_cli.rs`（「待ち受けの行を…読めなかった」「main が…ready にならなかった」の2つだけ）
+  - 前提の assert で落ちる: `tests/upstream_launch.rs` の `a_list_the_launching_face_cannot_read_yet_…`
+  - 往復が丸ごと欠けて件数が減る: `tests/server_chat.rs` の `concurrent_turns_on_the_same_session_are_written_indivisibly`（半端な件数なら揺れではなく、原子性の崩れを疑う）
+  - 55〜60 秒の停止（赤にはならない）: `tests/upstream_profile_editor.rs`（12 本同時に走らせたとき。テストの依頼の上限 120 秒に収まる）
+  - 読み直しの回数のずれ: web の `tests/chat-view-body-face.test.ts`（cargo の全体の実行と重なったとき）
+- 変異は複製ツリーで行う。リポジトリ根の形で丸ごと写し（`web/` だけ・Rust だけでは無関係なテストが落ちる）、置き場所は短いパス（`%TEMP%\pc<単位>-<agentId>\t`。長いと rustc が `0xc0000409` で落ちる）。`.git` は写さない（ワークツリーの `.git` はファイルなので `/XF .git` も要る）。**ただし `tests/issue_references.rs` / `tests/private_spellings.rs` / `tests/hashed_spellings.rs` は `git ls-files` を読み、`upstream_cli` の版のテストはコミットを読む**ので、全体を回す複製では、その中で使い捨てに `git init` し、元のツリーの `git ls-files` の一覧だけを `git add -f --pathspec-from-file` で載せて1つコミットする（B-61 の変異の回 / 2026-11-05。手順は `<measurements>\b61-aad4a70cc7b21c2cc\MUTATIONS.md`）。`web/node_modules` は写さず `pnpm install --frozen-lockfile`。復元の権威は `git archive HEAD` を展開したツリー（ただし成果物が未コミットのときは `HEAD` に無いので、変異を当てる前に取った控え）。終わったら消す（1つ 7〜8GB）。道具とログは自分の agentId を含む名前の下に置く（`/tmp` と scratchpad 直下は共有）。
 - 「全部赤」は穴が無いことを意味しない。**何を試していないか**を問う。是正を入れたら、それを外して緑に戻ることまで測る（`_noguard`）。「いま緑」を見たら、`main` に同じ変異を当ててから「この単位で失った」と書く。
 - 緑で残った変異は、テストの穴・死んだコード・等価変異・権威側にマスクされた変異・条件付き等価（2つの変異が互いを隠す）のどれかまで突き止める。等価だという申告こそ疑う。「終わらない」が出たら、待つ側に上限が無いことを疑う。
 
@@ -237,7 +245,7 @@ cargo fmt --all
 
 - **1つのワークツリーに触れてよいのは常に1人。** エージェントが走っている間、司令塔はそのツリーを触らず、そこへの指示も出さない（作業者への差し戻しはレビューが返ってから）。完了したエージェントも後から起きることがある。
 - コミットはパスを明示する（`git add -A` / `.` を使わない）。`main` で足した doc は、エージェントに参照させる前にブランチへ取り込む（隔離ワークツリーは `main` の後の変更を見ない）。
-- レビュアーに破壊的な git コマンド（`checkout --` / `restore` / `reset --hard` / `stash` / `clean`）を実行させない。変異の復元は自分で控えを取って自分で戻す。
+- レビュアーに破壊的な git コマンド（`checkout --` / `restore` / `reset --hard` / `stash` / `clean`）を実行させない。変異は作業者か司令塔が当て、当てた人が控えから戻す。
 - 共有の `target/` の exe は他人のビルドかもしれず、`cargo test` の後はテスト用ビルドになっている。実機の測定に使う exe は複製するか、直前に素の `cargo build` をする。
 - **自分が起こしたプロセスは PID で止める。`taskkill /IM personacore.exe`（イメージ名での一斉停止）は使わない** —— 利用者が遊んでいる exe も、他の作業者のテストが起こした子も一緒に止める（2026-09-30 にレビュアーが実行した）。起こすときに PID を控え、止めるときはその PID と、その子（`/T`）だけ。
 - **前景の Bash が上限（`timeout`）に当たっても、コマンドは止まらず裏へ回って動き続ける。** 待ちのループを出し直すと、同じ待ちが裏に積み上がる（2026-10-01 に B-58 の作業者が6本積んだ）。長い待ちは最初から `run_in_background` で走らせて完了の通知を待つ。
@@ -319,16 +327,11 @@ cargo fmt --all
 
 - **メイン/サブモデルの常駐 vs JIT切替** — どちらが速いか実測して決める。
 - **GPU 競合の解消戦略**（フェーズ3）— アンロード vs キューイング。実測して決める。
-- ~~**上流を LM Studio に限るか**~~ → **決定済み**（[ADR-0038](docs/adr/0038-what-personacore-requires-of-an-upstream.md) 採用 / A-7）。以下は、その後も守る注意として残す。**継ぎ目は `llm::LlmClient`。**
-  **⚠ 漏れの数はここに書かない。** **権威は `src/llm/mod.rs` の `#[cfg(test)] mod upstream_leaks`**
-  （箇所 / 名前 / (ファイル, 名前) の組を同時に固定。作業単位 A-7a）。
-  **[ADR-0036](docs/adr/0036-the-range-of-machines-is-a-constraint.md) 決定4 は
-  「増えたら決定の変更」と自分で書いている。増えたかどうかは、そのテストが赤くなるかで決まる。**
-  > 数をここへ写さないのは、写した数が doc ごとに食い違ったから（A-7a）。
-  > 上流に求める能力は [ADR-0038](docs/adr/0038-what-personacore-requires-of-an-upstream.md)。
-  > **⚠ 速さは根拠にならなかった** —— **LM Studio の中身は llama.cpp で、`:1234` はプロキシ。取り分は約 4.5%。**
-  > **根拠は「サンプラを personacore が持つ＝測定が再現する」** ——
-  > **揃えるまで `temperature 0` でも出力が 6 文字目で分岐していた。**
+
+決定済み: 上流は LM Studio に限らない（[ADR-0038](docs/adr/0038-what-personacore-requires-of-an-upstream.md)）。
+根拠は「サンプラを personacore が持つ＝測定が再現する」こと。継ぎ目は `llm::LlmClient`。
+上流固有の名前の漏れは `src/llm/mod.rs` の `#[cfg(test)] mod upstream_leaks` が権威で、数はここに書かない。
+漏れが増えたら決定の変更として扱う（[ADR-0036](docs/adr/0036-the-range-of-machines-is-a-constraint.md) 決定4）。
 
 決定済み: 出力形式は**「」で囲まれた部分が台詞、それ以外が地の文**。
 崩れたら生出力を丸ごと地の文にする（[ADR-0007](docs/adr/0007-output-format-markup.md)）。
