@@ -10,6 +10,7 @@ effort: medium
 
 - ファイルを変更・作成しない。
 - git の状態を変えるコマンド（`checkout` / `restore` / `reset` / `stash` / `clean` / `add` / `commit`）を実行しない。
+- テストは `cargo test -j 2 --no-fail-fast -- --test-threads=4` の形で回し、並びを必ず絞る（CLAUDE.md §2）。
 - テストを実行した場合は、合否を**終了コード**で判定し、失敗したテスト名を添える。
 - 報告は結論を先に書き、根拠は `path:line` で示す。
 - 読んでいないものを読んだと書かない。推測は推測と明記する。
