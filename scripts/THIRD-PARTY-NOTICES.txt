@@ -4064,7 +4064,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 ================================================================================
 [license] MIT
-[npm] rolldown 1.2.5
+[npm] rolldown 1.2.19
         git+https://github.com/rolldown/rolldown.git
 [text]
 MIT License
@@ -4135,7 +4135,7 @@ SOFTWARE.
 
 ================================================================================
 [license] MIT
-[npm] vite 8.2.4
+[npm] vite 8.2.6
         git+https://github.com/vitejs/vite.git
 [text]
 # Vite core license
