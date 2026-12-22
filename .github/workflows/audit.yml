@@ -1,0 +1,35 @@
+# 画面の依存の脆弱性を毎日調べる（marukei/personacore#93）。
+# Dependabot の警告は GitHub の依存グラフに頼るので、lockfile の形が変わると黙って届かなくなる。こちらは pnpm が lockfile を直接読む。
+# PR では回さない（新しい勧告が出ただけで、無関係な PR が赤くなるため）。
+# 使う Actions はコミットのハッシュで固定する（ci.yml と揃える）。
+name: Audit
+
+on:
+  schedule:
+    - cron: "17 0 * * *" # 毎日 09:17（日本時間）
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  web:
+    name: Web (pnpm audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # web/package.json の packageManager の版を入れる。
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: web/package.json
+
+      # lockfile だけを読むので、install は要らない。脆弱性が1件でもあれば赤くなる。
+      - name: pnpm audit
+        run: pnpm audit
