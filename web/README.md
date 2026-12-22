@@ -24,7 +24,14 @@ Svelte 5 + Vite 8 + TypeScript 7。**なぜこの組み合わせかは
 
 ## パッケージマネージャは `pnpm`
 
-`package.json` の `packageManager` に `pnpm@9.7.0` を書いてある。
+版は `package.json` の `packageManager` で固定してある。手元の pnpm が別の版でも、`web/` の中では固定した版に切り替わる（手元が 12.16.1 のときに確認）。
+版を上げるときは、公開から7日以上たっていて、既知の脆弱性に当てはまらない版を選ぶ。
+[docs/09-setup.md](../docs/09-setup.md) の「歩いた道」の pnpm の欄も、手順2を歩き直して合わせる（`tests/setup_doc.rs` が一致を見ている）。
+
+**⚠ pnpm 12 へは、まだ上げない**（2026-12-22 / B-86）。12 は `pnpm-lock.yaml` の先頭に、pnpm 自身の版を書いた別の YAML 文書を足す。
+GitHub の依存グラフは先頭の文書しか読まないので（その形の lockfile を持つ公開リポジトリの SBOM で確認）、
+画面の依存に脆弱性が出ても Dependabot の警告が届かなくなる。
+**版を上げたら、`pnpm-lock.yaml` が `---` で始まっていないことを確かめる。**
 
 > **⚠ 2026-08-26 まで、この機の `npm` は壊れていた**
 > （`Class extends value undefined is not a constructor or null`）。**いまは直っている。**
