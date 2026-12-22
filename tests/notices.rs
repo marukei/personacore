@@ -259,9 +259,17 @@ fn tree_crates(output: &str) -> BTreeSet<(String, String)> {
 
 /// `pnpm-lock.yaml` の `packages:` の節から `(名前, 版)` を読む
 /// （`  svelte@5.56.10:` / `  '@scope/name@1.2.3':`）。**`snapshots:` 等の他の節は読まない。**
+///
+/// **読むのは最後の YAML 文書だけ。** pnpm 12 は `packageManager` の版を、自分自身の
+/// ハッシュと一緒に**先頭の別の文書**（`---` で区切る）へ書く。そちらにも `packages:` が
+/// あるので、最初の1つを読むと画面の依存が1つも見えない。
 fn lockfile_packages(source: &str) -> BTreeSet<(String, String)> {
-    source
-        .lines()
+    let lines: Vec<&str> = source.lines().collect();
+    lines
+        .rsplit(|line| line.trim_end() == "---")
+        .next()
+        .unwrap_or_default()
+        .iter()
         .skip_while(|line| line.trim_end() != "packages:")
         .skip(1)
         .take_while(|line| line.is_empty() || line.starts_with(' '))
@@ -513,6 +521,55 @@ snapshots:
         assert_eq!(
             lockfile_packages(&source),
             [pair("@scope/pkg", "2.1.1"), pair("svelte", "5.56.10")].into()
+        );
+    }
+}
+
+/// pnpm が自分自身の版を書く先頭の文書を読まず、画面の依存の文書を読むこと。
+///
+/// 先頭の文書にも `svelte` を（違う版で）植えてある —— 両方の文書を混ぜて読む形も赤にする。
+#[test]
+fn the_lockfile_scan_skips_the_document_that_pins_pnpm_itself() {
+    let lock = "\
+---
+lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    packageManagerDependencies:
+      pnpm:
+        specifier: 12.29.0
+        version: 12.29.0
+
+packages:
+
+  pnpm@12.29.0:
+    resolution: {integrity: sha512-p}
+
+  svelte@1.0.0:
+    resolution: {integrity: sha512-q}
+
+snapshots:
+
+  pnpm@12.29.0: {}
+
+---
+lockfileVersion: '9.0'
+
+packages:
+
+  svelte@5.56.10:
+    resolution: {integrity: sha512-y}
+
+snapshots:
+
+  svelte@5.56.10: {}
+";
+    for source in both_newlines(lock) {
+        assert_eq!(
+            lockfile_packages(&source),
+            [pair("svelte", "5.56.10")].into()
         );
     }
 }

@@ -150,13 +150,16 @@
 | **OS** | Windows 11 Pro（10.0.26200） |
 | **GPU** | GeForce RTX 4070（VRAM 12GB） |
 | **rustc** | 1.97.1（host `x86_64-pc-windows-msvc`） |
-| **pnpm** | 9.7.0 |
+| **pnpm** | 12.29.0 |
 | **Node** | v26.7.0 |
 | **PowerShell** | 7.6.5 |
 | **上流** | LM Studio（この回の既定の宛先。起動済み。歩いた時点の記録） |
 | **モデル** | `ministral-3-14b-instruct-2512`（本文・サブとも既定のまま） |
 
 **⚠ 何も無い状態から確かめるため、新しく `git clone` したツリーで歩いた。**
+
+**⚠ pnpm の欄だけは別の回の値である。** 2026-09-03 の回は 9.7.0 で歩いた。
+2026-12-22 に pnpm を 12.29.0 へ上げ、**手順 2 だけを**新しい clone で歩き直した（B-86）。ほかの手順は歩き直していない。
 
 ### 1. clone してビルドし、テストを通す
 
@@ -196,6 +199,7 @@ cd ..
 * `pnpm install --frozen-lockfile` は `Done in 1.8s`。
   **⚠ この機は pnpm の store が既に温まっている。** 初めての機では、ここはもっと掛かる。
 * `pnpm run build` は 135 modules を変換して `built in 510ms`。`web/dist` が出来る。
+* 2026-12-22 に pnpm 12.29.0 で歩き直した回は、install が `Done in 1.7s`、build が 163 modules で `built in 1.06s`。
 
 ### 3. 起動する
 
@@ -257,7 +261,7 @@ curl -X POST http://127.0.0.1:<ポート>/v1/chat/completions -H "Content-Type: 
 **上の名乗りとの違いは3つだけ**——**日付が 2026-09-18**、
 **リビジョンは `b1ba6c1` に F-4a の未コミットの差分を重ねた作業ツリー**、
 **PowerShell は 7.6.6**（上の表は 7.6.5。どちらも 7 系）。
-**機・GPU・rustc・pnpm・Node は上の表のまま。**
+**機・GPU・rustc・Node は上の表のまま。** pnpm はこの回も 9.7.0。
 **⚠ 上流は起動していない**——**この回に上流は要らない**（画面と API の形だけを見る）。
 
 ```powershell

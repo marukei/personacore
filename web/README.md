@@ -24,7 +24,10 @@ Svelte 5 + Vite 8 + TypeScript 7。**なぜこの組み合わせかは
 
 ## パッケージマネージャは `pnpm`
 
-`package.json` の `packageManager` に `pnpm@9.7.0` を書いてある。
+版は `package.json` の `packageManager` で固定してある。手元の pnpm が別の版でも、`web/` の中では固定した版に切り替わる（手元が 12.16.1 のときに確認）。
+pnpm 自身のハッシュは `pnpm-lock.yaml` の先頭の文書（`packageManagerDependencies`）に入る。
+版を上げるときは `packageManager` を書き換えて `pnpm install` を回し、両方をコミットする。
+[docs/09-setup.md](../docs/09-setup.md) の「歩いた道」の pnpm の欄も、手順2を歩き直して合わせる（`tests/setup_doc.rs` が一致を見ている）。
 
 > **⚠ 2026-08-26 まで、この機の `npm` は壊れていた**
 > （`Class extends value undefined is not a constructor or null`）。**いまは直っている。**
