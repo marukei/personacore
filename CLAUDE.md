@@ -329,7 +329,7 @@ cargo fmt --all
 - **GPU 競合の解消戦略**（フェーズ3）— アンロード vs キューイング。実測して決める。
 
 決定済み: 上流は LM Studio に限らない（[ADR-0038](docs/adr/0038-what-personacore-requires-of-an-upstream.md)）。
-根拠は「サンプラを personacore が持つ＝測定が再現する」こと。継ぎ目は `llm::LlmClient`。
+限ると継ぎ目の `llm::LlmClient` を捨てることになる。測定を再現させるため、サンプラは personacore が持つ。
 上流固有の名前の漏れは `src/llm/mod.rs` の `#[cfg(test)] mod upstream_leaks` が権威で、数はここに書かない。
 漏れが増えたら決定の変更として扱う（[ADR-0036](docs/adr/0036-the-range-of-machines-is-a-constraint.md) 決定4）。
 
