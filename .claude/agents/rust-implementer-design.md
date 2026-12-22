@@ -33,7 +33,7 @@ effort: high
 
 ```bash
 cargo build                                    # ← 省略不可
-cargo test
+cargo test -j 2 --no-fail-fast -- --test-threads=4   # ← 並びを必ず絞る（CLAUDE.md §2）
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all
 ```

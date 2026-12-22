@@ -57,7 +57,7 @@ rustup が管理する `stable-x86_64-pc-windows-msvc` の一本。**素の `car
 
 ```bash
 cargo build
-cargo test
+cargo test -j 2 --no-fail-fast -- --test-threads=4   # ← 並びを必ず絞る（理由は CLAUDE.md §2）
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all
 ```
