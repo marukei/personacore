@@ -74,15 +74,22 @@ fn fake_llama_on_path() -> &'static Path {
         std::fs::create_dir_all(&bin_dir).expect("置き場所を作れること");
         // **名前は `llama`（＋この OS の実行ファイルの接尾辞）** ——
         // プロファイルが `command` を書かなければ、この綴りが `PATH` から引かれる。
-        let target = bin_dir.join(format!("llama{}", std::env::consts::EXE_SUFFIX));
+        //
+        // **`llama-server` の名前でも置く**（作業単位 A-27）。偽物は置かれた名前で受ける形を変える
+        // （`tests/support/fake_llama.rs` の `wrong_shape`）。**引く腕は絶対パスで指す**
+        // （[`fake_llama_server`]。`PATH` のほかの `llama-server` を引く余地を残さない）。
+        //
         // **⚠ 前の回の偽物がまだ生きていると、複製は「使用中」で失敗する**
         // （Windows / 2026-09-19 に実測: 打ち切られた走行が残した `llama.exe` が掴んでいた）。
         // **既に写しが在れば、それでよい**——中身は同じ実行ファイルである。
-        if std::fs::copy(env!("CARGO_BIN_EXE_fake_llama"), &target).is_err() {
-            assert!(
-                target.is_file(),
-                "偽の llama を置けず、前の写しも無い: {target:?}"
-            );
+        for name in ["llama", "llama-server"] {
+            let target = bin_dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+            if std::fs::copy(env!("CARGO_BIN_EXE_fake_llama"), &target).is_err() {
+                assert!(
+                    target.is_file(),
+                    "偽の {name} を置けず、前の写しも無い: {target:?}"
+                );
+            }
         }
 
         let mut value = std::ffi::OsString::from(&bin_dir);
@@ -91,10 +98,15 @@ fn fake_llama_on_path() -> &'static Path {
             value.push(existing);
         }
         // SAFETY: `OnceLock` の中なので、このプロセスで書くのは1回だけ。
-        // **外す側は居ない**（足すのは `llama` しか入っていないディレクトリ）。
+        // **外す側は居ない**（足すのは偽の `llama` と `llama-server` しか入っていないディレクトリ）。
         unsafe { std::env::set_var("PATH", value) };
         bin_dir
     })
+}
+
+/// **偽の `llama-server` の絶対パス**（[`fake_llama_on_path`] が置いたもの）。
+fn fake_llama_server() -> PathBuf {
+    fake_llama_on_path().join(format!("llama-server{}", std::env::consts::EXE_SUFFIX))
 }
 /// **偽の gguf**（中身は見られない。**実在するかだけ**が見られる）。
 fn fake_gguf(dir: &Path, name: &str) -> PathBuf {
@@ -892,6 +904,186 @@ async fn an_upstream_that_names_another_model_is_reported_as_failed() {
     assert!(
         reason.contains("planted-wanted.gguf"),
         "何を期待していたのかも言うこと: {launch}"
+    );
+
+    serving.stop().await;
+    wait_until_gone(upstream_port, "起こした上流").await;
+}
+
+// ----------------------------------------------------------------------
+// `llama-server` を直に起こす（ADR-0069 / 作業単位 A-27 = marukei/personacore#95）
+// ----------------------------------------------------------------------
+
+/// **1つの面だけを起こすプロファイル**（`command` と追加の引数を指定する）。
+fn one_face_profile(
+    upstream_port: u16,
+    gguf: &Path,
+    command: Option<&Path>,
+    args: &[&str],
+) -> String {
+    let mut main = serde_json::json!({
+        "endpoint": format!("http://127.0.0.1:{upstream_port}"),
+        "model": "planted-body-model-id",
+        "gguf": gguf,
+        "args": args,
+    });
+    if let Some(command) = command {
+        main["command"] = serde_json::json!(command);
+    }
+    serde_json::json!({ "planted": { "main": main } }).to_string()
+}
+
+/// **`command` が `llama-server` なら、`serve` を付けずに起こし、載ったら「準備完了」、止めたら消える**
+/// （ADR-0069 §決定1）。
+///
+/// **偽の `llama-server` は `serve` を受け取ると待ち受けずに終わる**（`tests/support/fake_llama.rs` の
+/// `wrong_shape`）。**`serve` が渡れば `ready` に届かない。**
+///
+/// **`command` は Windows の綴り（`\`）を含む絶対パス**（`Path` をそのまま JSON にする）。
+#[tokio::test]
+async fn a_command_named_llama_server_is_started_without_serve_and_stopped_with_the_server() {
+    let dir = tempfile::tempdir().expect("一時ディレクトリを作れること");
+    let server = fake_llama_server();
+    let gguf = fake_gguf(dir.path(), "planted-direct.gguf");
+    let marker = dir.path().join(TOUCH_MARKER);
+    let marker_text = marker.to_string_lossy().into_owned();
+    let upstream_port = free_port();
+    let port = free_port();
+
+    let (profiles, _) = read(&one_face_profile(
+        upstream_port,
+        &gguf,
+        Some(&server),
+        &["--pc-touch", &marker_text],
+    ));
+    let (config, plan) = config_of(&profiles, "planted", dir.path(), port);
+
+    let mut serving = serve(config, plan);
+    let launch = wait_for_state(port, "main", "ready").await;
+    assert_eq!(
+        launch["answered_name"],
+        serde_json::json!("planted-direct.gguf"),
+        "gguf のファイル名で「載った」と認めること: {launch}"
+    );
+
+    // **受け取った引数列は `-m` で始まる**（`serve` が無く、ほかの形と順は今までどおり）。
+    let invocation = std::fs::read_to_string(&marker).expect("印を読めること");
+    let expected = format!(
+        "-m {} --host 127.0.0.1 --port {upstream_port} --pc-touch {marker_text}",
+        gguf.to_string_lossy()
+    );
+    assert_eq!(invocation, expected, "serve を付けずに、同じ形で渡すこと");
+
+    assert!(
+        answers(upstream_port).await,
+        "起こした llama-server が答えること"
+    );
+    serving.stop().await;
+    wait_until_gone(upstream_port, "起こした llama-server").await;
+}
+
+/// **`serve` で起こした子が「`.gguf` を除いた名前」を名乗ったら、常駐サービス経由と言う**
+/// （ADR-0069 §決定3）。**失敗のままにする**（§決定2）。
+///
+/// **対照は次の2本**: 同じ名前を `llama-server` が名乗る腕
+/// （[`a_stem_answered_by_llama_server_is_still_another_model`]）と、
+/// 別の名前を `serve` の子が名乗る腕（[`another_name_answered_to_serve_keeps_the_old_reason`]）。
+#[tokio::test]
+async fn a_stem_answered_to_serve_is_told_to_use_llama_server() {
+    let dir = tempfile::tempdir().expect("一時ディレクトリを作れること");
+    fake_llama_on_path();
+    let gguf = fake_gguf(dir.path(), "planted-resident.gguf");
+    let upstream_port = free_port();
+    let port = free_port();
+
+    let (profiles, _) = read(&one_face_profile(
+        upstream_port,
+        &gguf,
+        None,
+        &["--pc-answer", "planted-resident"],
+    ));
+    let (config, plan) = config_of(&profiles, "planted", dir.path(), port);
+
+    let mut serving = serve(config, plan);
+    let launch = wait_for_state(port, "main", "failed").await;
+    let reason = launch["reason"].as_str().unwrap_or_default();
+    for said in ["常駐サービス", "llama-server", "llama service stop"] {
+        assert!(reason.contains(said), "{said:?} を言うこと: {launch}");
+    }
+    assert!(
+        !reason.contains("別のモデル"),
+        "常駐サービスを別のモデルと言わないこと: {launch}"
+    );
+    // **置き場所は載らない**（絶対制約）。
+    assert!(
+        !reason.contains('/') && !reason.contains('\\'),
+        "理由に置き場所が載っている: {launch}"
+    );
+
+    serving.stop().await;
+    wait_until_gone(upstream_port, "起こした上流").await;
+}
+
+/// **`llama-server` で起こした子が同じ名前を名乗っても、今までどおり「別のモデル」**
+/// （ADR-0069 §決定3。`serve` を付けていないので、常駐サービスは居ない）。
+#[tokio::test]
+async fn a_stem_answered_by_llama_server_is_still_another_model() {
+    let dir = tempfile::tempdir().expect("一時ディレクトリを作れること");
+    let server = fake_llama_server();
+    let gguf = fake_gguf(dir.path(), "planted-resident.gguf");
+    let upstream_port = free_port();
+    let port = free_port();
+
+    let (profiles, _) = read(&one_face_profile(
+        upstream_port,
+        &gguf,
+        Some(&server),
+        &["--pc-answer", "planted-resident"],
+    ));
+    let (config, plan) = config_of(&profiles, "planted", dir.path(), port);
+
+    let mut serving = serve(config, plan);
+    let launch = wait_for_state(port, "main", "failed").await;
+    assert_eq!(
+        launch["reason"],
+        serde_json::json!(
+            "上流が別のモデルを名乗っています（planted-resident／期待は planted-resident.gguf）"
+        ),
+        "今までの文面のままであること: {launch}"
+    );
+
+    serving.stop().await;
+    wait_until_gone(upstream_port, "起こした上流").await;
+}
+
+/// **`serve` の子が別の名前を名乗ったら、今までどおり「別のモデル」**（ADR-0069 §決定3）。
+///
+/// **`an_upstream_that_names_another_model_is_reported_as_failed` は名前が載ることしか見ない**
+/// ——常駐サービスの文面も2つの名前を載せるので、**文面を丸ごと比べるのはこちら。**
+#[tokio::test]
+async fn another_name_answered_to_serve_keeps_the_old_reason() {
+    let dir = tempfile::tempdir().expect("一時ディレクトリを作れること");
+    fake_llama_on_path();
+    let gguf = fake_gguf(dir.path(), "planted-resident.gguf");
+    let upstream_port = free_port();
+    let port = free_port();
+
+    let (profiles, _) = read(&one_face_profile(
+        upstream_port,
+        &gguf,
+        None,
+        &["--pc-answer", "planted-other"],
+    ));
+    let (config, plan) = config_of(&profiles, "planted", dir.path(), port);
+
+    let mut serving = serve(config, plan);
+    let launch = wait_for_state(port, "main", "failed").await;
+    assert_eq!(
+        launch["reason"],
+        serde_json::json!(
+            "上流が別のモデルを名乗っています（planted-other／期待は planted-resident.gguf）"
+        ),
+        "今までの文面のままであること: {launch}"
     );
 
     serving.stop().await;

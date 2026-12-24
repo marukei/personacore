@@ -8,7 +8,8 @@
 //!   ↓
 //!   環境変数4つと同じ入口（PERSONACORE_LLM_ENDPOINT / _MAIN_MODEL /
 //!                          _SUB_LLM_ENDPOINT / _SUB_MODEL）
-//!   ＋ gguf を書いた面だけ `llama serve` を起こす（`super::launch`）
+//!   ＋ gguf を書いた面だけ `llama serve` を起こす（`super::launch`。
+//!     `command` が `llama-server` なら `serve` を付けない / ADR-0069 §決定1）
 //! ```
 //!
 //! # ここは**純粋関数**である（2つの例外を除く）
@@ -30,7 +31,7 @@
 //! | **知らない面**（`main` / `sub` 以外）は名前を挙げて止まる | `sub` を `third` と書くと「書いたのに効かない」になり、手掛かりが1つも出ない |
 //! | **知らない鍵**も綴りを挙げて止まる | `gguf` を `ggml` と綴ると**「起こす」が静かに消え**、あとで出る「上流に繋がりません」が**別の事実**に読める |
 //! | `sub` が無ければ**抽出も本文と同じ上流** | ADR-0039 §決定1 |
-//! | **gguf を書いた面の `endpoint` はループバックだけ** | そのホストが `llama serve --host` へ渡る。**外から繋がる待ち受けを作らない**（CLAUDE.md §セキュリティ） |
+//! | **gguf を書いた面の `endpoint` はループバックだけ** | そのホストが、起こす llama の `--host` へ渡る。**外から繋がる待ち受けを作らない**（CLAUDE.md §セキュリティ） |
 //! | **gguf の無い面は縛らない** | 待ち受けを作ったのはこちらではない。縛ると「2台目の機に上流を置く」形（ADR-0039 §結果）が書けない |
 //! | **`args` に `--host` / `--port` を書かせない**（F-4b-2） | `args` は後ろへ足されるので、後ろが勝つ実装ではループバックの検証が素通りになる（`--host 0.0.0.0`） |
 //! | `~` を展開する | 見本は機をまたいで写される |
@@ -40,6 +41,8 @@
 //! `context_tokens`（ADR-0054 §決定1）・`api_key`（ADR-0056 §決定1）・`allow_key_over_plain_http`
 //! （ADR-0056 §決定5）・`sampling`（ADR-0058 §決定1）・`response_tokens`（ADR-0059 §決定2）。**
 //! 「モデルの置き場所が変わる」のと同じ理由で、**実行ファイルの置き場所も変わる。**
+//! **`command` のファイル名が `llama-server` なら `serve` を付けずに起こす**（鍵は足さない /
+//! ADR-0069 §決定1。判定は [`command_names_llama_server`]）。
 //!
 //! | 規則（`api_key` / 作業単位 A-13b-1） | なぜ |
 //! |---|---|
@@ -203,6 +206,33 @@ pub const CONTEXT_TOKENS_KEY: &str = FACE_KEYS[5];
 /// **同じ名前にすると「自分の子かどうか」を名前で語る誘惑ができる**
 /// （止めるのは控えた PID だけ / ADR-0042 §決定2）。
 pub const DEFAULT_COMMAND: &str = "llama";
+
+/// `command` を `serve` を付けずに起こすときのファイル名（拡張子を除く / ADR-0069 §決定1）。
+const DIRECT_SERVER_NAME: &str = "llama-server";
+
+/// **`command` のファイル名が `llama-server` か。純粋関数。**（ADR-0069 §決定1 /
+/// 作業単位 A-27 = marukei/personacore#95）
+///
+/// * 見るのはファイル名の部分だけ（区切りは `/` と `\` の両方。Windows の2つの綴りを同じに読む）。
+///   **ディレクトリの名前が `llama-server` でも対象にしない**（`llama-server/llama`）。
+/// * 末尾の `.exe` は1回だけ外す。大文字小文字は問わない。
+/// * **完全一致だけ**（`my-llama-server` / `llama-server-old` は今までどおり `serve` を付ける）。
+#[must_use]
+pub fn command_names_llama_server(command: &str) -> bool {
+    let file_name = command.rsplit(['/', '\\']).next().unwrap_or(command);
+    let stem = match file_name.len().checked_sub(".exe".len()) {
+        // **`get` で切る**——`at` は文字の途中に来うる（日本語のファイル名）。添字で切ると panic する。
+        Some(at)
+            if file_name
+                .get(at..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(".exe")) =>
+        {
+            &file_name[..at]
+        }
+        _ => file_name,
+    };
+    stem.eq_ignore_ascii_case(DIRECT_SERVER_NAME)
+}
 
 /// データディレクトリの下の、既定のプロファイルの置き場所。**純粋関数。**
 ///
@@ -690,6 +720,13 @@ impl FaceLaunch {
     #[must_use]
     pub fn command(&self) -> &str {
         &self.command
+    }
+
+    /// **`-m` の前に `serve` を付けて起こすか。** `command` が `llama-server` なら付けない
+    /// （ADR-0069 §決定1 / 作業単位 A-27 = marukei/personacore#95。判定は [`command_names_llama_server`]）。
+    #[must_use]
+    pub fn gives_serve(&self) -> bool {
+        !command_names_llama_server(&self.command)
     }
 
     /// 載せる gguf。**`~` は展開済み。実在は確かめていない。**
@@ -1478,7 +1515,7 @@ fn parse_face(
             })?;
 
             // **gguf を書いた面だけ、宛先をループバックに縛る。**
-            // このホストがそのまま `llama serve --host` へ渡る ——
+            // このホストがそのまま、起こす llama の `--host` へ渡る ——
             // ループバック以外を書くと、**外から繋がる待ち受けを、この実行ファイルが作る。**
             if !is_loopback(&host) {
                 return Err(shape(
@@ -1972,7 +2009,7 @@ fn host_and_port(endpoint: &str) -> Option<(String, u16)> {
     Some((host, port.parse().ok()?))
 }
 
-/// `endpoint` から作って `llama serve` へ渡す旗（**`args` には書かせない**）。
+/// `endpoint` から作って、起こす llama へ渡す旗（**`args` には書かせない**）。
 const RESERVED_SERVE_FLAGS: [&str; 2] = ["--host", "--port"];
 
 /// **その引数は `endpoint` から作る旗か。純粋関数**（作業単位 F-4b-2 / Issue origin#2）。
@@ -2034,6 +2071,83 @@ pub(crate) const FACE_LABEL_SEPARATOR: &str = "+";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **`serve` を付けないのは、ファイル名が `llama-server` に完全に一致するときだけ**
+    /// （ADR-0069 §決定1 / 作業単位 A-27 = marukei/personacore#95）。
+    ///
+    /// **対象と対象外を同じ表に並べる**（どちらかに倒す変異を、片側だけでは見分けられない）。
+    #[test]
+    fn only_a_command_named_llama_server_is_started_without_serve() {
+        let direct = [
+            "llama-server",
+            "llama-server.exe",
+            "LLAMA-SERVER.EXE",
+            "Llama-Server",
+            "C:/tools/llama-server.exe",
+            "C:\\tools\\llama-server.exe",
+            "/opt/llama/bin/llama-server",
+            "./llama-server",
+        ];
+        for command in direct {
+            assert!(
+                command_names_llama_server(command),
+                "llama-server として扱うこと: {command}"
+            );
+        }
+
+        let with_serve = [
+            DEFAULT_COMMAND,
+            "llama",
+            "llama.exe",
+            "C:\\tools\\llama.exe",
+            "my-llama-server",
+            "my-llama-server.exe",
+            "llama-server-old",
+            "llama-server-old.exe",
+            "llama-server.exe.bak",
+            "llama-servers",
+            "llama-serve",
+            // **ディレクトリの名前のほうが `llama-server` でも、ファイル名は `llama`。**
+            "llama-server/llama",
+            "C:\\llama-server\\llama.exe",
+            "C:/llama-server/llama",
+            // **`.exe` を2度は剥がさない。**
+            "llama-server.exe.exe",
+            // **末尾から4バイト目が文字の途中に来る名前**（添字で切ると panic する）。
+            "ラマ",
+            "C:\\ツール\\aラマ",
+        ];
+        for command in with_serve {
+            assert!(
+                !command_names_llama_server(command),
+                "今までどおり serve を付けること: {command}"
+            );
+        }
+    }
+
+    /// **読み取った `command` が、そのまま判定に渡る**（既定の `llama` は `serve` を付ける側）。
+    ///
+    /// **同じ1つの読み取りの中で、両方の側を並べる**（`main` は `llama-server`・`sub` は既定）。
+    #[test]
+    fn the_parsed_command_decides_whether_serve_is_given() {
+        let profiles = parse_profiles(
+            r#"{ "a": {
+                  "main": { "endpoint": "http://127.0.0.1:47301", "model": "m", "gguf": "/x/a.gguf",
+                            "command": "C:\\tools\\llama-server.exe" },
+                  "sub":  { "endpoint": "http://127.0.0.1:47302", "model": "s", "gguf": "/x/b.gguf" }
+            } }"#,
+            None,
+        )
+        .expect("読めること");
+        let profile = profiles.select("a").expect("在ること");
+        let main = profile.main().launch().expect("起こす面であること");
+        let sub = profile
+            .sub()
+            .and_then(ProfileFace::launch)
+            .expect("起こす面であること");
+        assert!(!main.gives_serve(), "llama-server には serve を付けない");
+        assert!(sub.gives_serve(), "既定の llama には serve を付ける");
+    }
 
     /// **飛ばす番号は、全部のプロファイルの gguf の面の番号**（ADR-0057 §決定3 / 作業単位 F-11b）。
     ///

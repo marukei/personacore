@@ -104,7 +104,10 @@ drift). Each side is one of two kinds
 ([docs/adr/0042-the-executable-owns-the-upstream-it-starts.md](docs/adr/0042-the-executable-owns-the-upstream-it-starts.md)):
 
 - **A side that names a gguf file** — personacore starts `llama serve` for it and, when
-  it shuts down, stops only the processes it started itself.
+  it shuts down, stops only the processes it started itself. With newer llama.cpp
+  builds, which load models in a background service, set the profile's `command` to
+  `llama-server`; personacore then starts it without `serve`
+  ([docs/adr/0069-launch-llama-server-directly.md](docs/adr/0069-launch-llama-server-directly.md)).
 - **A side without a gguf file** — personacore only connects to a server that is
   **already running**. It neither starts nor stops it, and the server may be started
   after personacore.

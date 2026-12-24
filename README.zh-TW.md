@@ -62,7 +62,7 @@ personacore (Rust / axum)  ←→  SQLite
 上游設定檔有兩側：聊天，以及背景作業（記憶擷取與漂移）。每一側各屬於兩種類型之一
 （[docs/adr/0042-the-executable-owns-the-upstream-it-starts.md](docs/adr/0042-the-executable-owns-the-upstream-it-starts.md)）：
 
-- **指定了 gguf 檔案的一側** — personacore 會為它啟動 `llama serve`，並在關閉時，只停止由它自己啟動的處理程序。
+- **指定了 gguf 檔案的一側** — personacore 會為它啟動 `llama serve`，並在關閉時，只停止由它自己啟動的處理程序。較新版的 llama.cpp 會在背景服務中載入模型；使用這類版本時，請將設定檔的 `command` 設為 `llama-server`，personacore 便會以不加 `serve` 的方式啟動它（[docs/adr/0069-launch-llama-server-directly.md](docs/adr/0069-launch-llama-server-directly.md)）。
 - **未指定 gguf 檔案的一側** — personacore 只會連線到**已在執行中**的伺服器。它既不啟動也不停止該伺服器，且該伺服器可以在 personacore 之後才啟動。
 
 **除非你要求，否則 personacore 不會啟動上游**，因為載入模型會佔用 GPU。你可以用以下方式提出要求：啟動時使用 `--upstream <name>`、在網頁介面中切換設定檔（`POST /admin/upstream/profile`），或按下等待啟動（`not_started`）的那一側的啟動按鈕。若啟動時未加旗標，personacore 會載入你上次選取的設定檔，但不會啟動它

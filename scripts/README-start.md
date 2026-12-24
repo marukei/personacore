@@ -157,11 +157,13 @@ Copy-Item ./scripts/upstreams.sample.json ./scripts/upstreams.json
   **サーバ側のつまみは1つも増えていない。**
 - `gguf` を**書いた面だけ**、personacore が `llama serve` を起こす。書かなければ起こさない
   （`split` の `main` は LM Studio なので書いていない）。
-- **`command` は任意**（既定 `llama`）。**PATH に無い `llama` を絶対パスで指すためだけに在る**
+- **`command` は任意**（既定 `llama`）。PATH に無い `llama` を絶対パスで指すために在る
   （[ADR-0042 §決定1](../docs/adr/0042-the-executable-owns-the-upstream-it-starts.md)）。
   「モデルの置き場所が変わる」のと同じ理由で、**実行ファイルの置き場所も変わる。**
+  **新しい llama.cpp（モデルを常駐サービスに載せる版）では `llama-server` を書く**（`serve` を付けずに起こす /
+  [ADR-0069](../docs/adr/0069-launch-llama-server-directly.md)）。
 - **`gguf` を書いた面の `endpoint` は、ループバックだけ**
-  （`127.0.0.1` / `localhost` / `[::1]`）。そのホストが `llama serve --host` に渡るので、
+  （`127.0.0.1` / `localhost` / `[::1]`）。そのホストが、起こす llama の `--host` に渡るので、
   **外から繋がる待ち受けを作らないようにしている。**
   **`gguf` の無い面は縛らない** —— あちらの待ち受けを作ったのは personacore ではなく、
   縛ると「別の機に上流を置く」形（[ADR-0039 §結果](../docs/adr/0039-two-upstreams-for-two-jobs.md)）が
@@ -183,7 +185,7 @@ Copy-Item ./scripts/upstreams.sample.json ./scripts/upstreams.json
   `allow_key_over_plain_http` だけ）。
   `gguf` を `ggml` と綴っても**黙って無視しない**（無視すると「起こす」が静かに消えて、
   あとで出る「上流に繋がりません」が**別の事実**に読める）。
-- `args` は `llama serve` へそのまま渡す。**`--host` と `--port` は書かない** ——
+- `args` は、起こす llama へそのまま渡す。**`--host` と `--port` は書かない** ——
   `endpoint` から作って personacore が足す。
   **1要素に空白を入れても割れない**（`Command` が引数を1つずつ渡す。
   PowerShell の `Start-Process` はそれが出来ず、`F-9` は手で引用符を足していた）。

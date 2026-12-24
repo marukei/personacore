@@ -130,6 +130,9 @@ pwsh ./scripts/package.ps1
 
 - **起こす面** —— 上流プロファイル（`upstreams.json`）で gguf を書いた面。
   personacore が `llama serve` を起こし、**終了時に自分が起こした子だけを止める。**
+  新しい llama.cpp（モデルを常駐サービスに載せる版）では、プロファイルの `command` に `llama-server` を書く。
+  その面は `serve` を付けずに `llama-server` を起こす
+  （[docs/adr/0069-launch-llama-server-directly.md](docs/adr/0069-launch-llama-server-directly.md)）。
 - **繋ぐ面** —— gguf を書いていない面。**既に動いているサーバ**（LM Studio・中継など）へ繋ぐだけで、
   起こしも止めもしない。繋ぐ先のサーバはあとから起動してよく、personacore を起動し直す必要は無い。
 

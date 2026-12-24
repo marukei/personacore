@@ -16,6 +16,17 @@
 //! llama serve -m <gguf> --host <h> --port <p> [args…]
 //! ```
 //!
+//! **`llama-server`（＋ `.exe`）という名前で置かれたときは、`serve` を付けない形を受ける**
+//! （ADR-0069 §決定1 / 作業単位 A-27 = marukei/personacore#95）:
+//!
+//! ```text
+//! llama-server -m <gguf> --host <h> --port <p> [args…]
+//! ```
+//!
+//! **⚠ 名前で受ける形を変えるのは、渡っても通る偽物ではこの違いを見張れないから。**
+//! 本物の `llama-server` は `serve` を知らない引数として断る。`llama` は `serve` が無いと
+//! 待ち受けない。**この偽物もそれぞれ、待ち受けずに終わる**（終了コード [`WRONG_SHAPE_EXIT`]）。
+//!
 //! **`--pc-` で始まる引数だけが、この偽物の腕を選ぶ**（本物には無い綴り）。
 //!
 //! | 腕 | 何をするか |
@@ -90,6 +101,13 @@ fn main() {
     // **起きた印は、いちばん先に付ける。** 即終了の腕でも残る。
     if let Some(path) = value_of(TOUCH_FLAG) {
         let _ = std::fs::write(&path, args.join(" "));
+    }
+
+    // **置かれた名前と、受け取った形が合わなければ、待ち受けずに帰る**（作業単位 A-27）。
+    // **印の後に見る**——どんな形を受け取ったかは、印に残す。
+    if let Some(wrong) = wrong_shape(&own_name(), &args) {
+        eprintln!("fake llama: {wrong}");
+        std::process::exit(WRONG_SHAPE_EXIT);
     }
 
     // **即終了の腕は、待ち受けずに帰る**（`HasExited` の相当）。
@@ -198,6 +216,38 @@ fn main() {
         };
         let _ = stream.write_all(response.as_bytes());
         let _ = stream.flush();
+    }
+}
+
+/// **置かれた名前と受け取った形が合わないときの終了コード**（**本物の `llama` には無い意味**）。
+const WRONG_SHAPE_EXIT: i32 = 96;
+
+/// **この偽物が置かれた名前**（拡張子を除き、小文字にしたもの）。読めなければ空。
+fn own_name() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| {
+            path.file_stem()
+                .map(|stem| stem.to_string_lossy().to_ascii_lowercase())
+        })
+        .unwrap_or_default()
+}
+
+/// **置かれた名前に対して、受け取った形が違えば、その説明を返す。**
+///
+/// | 置かれた名前 | 先頭の引数が `serve` | 先頭の引数が `serve` でない |
+/// |---|---|---|
+/// | `llama-server` | **断る**（本物は知らない引数として断る） | 受ける |
+/// | `llama` | 受ける | **断る**（本物は待ち受けない） |
+/// | それ以外 | 受ける | 受ける |
+fn wrong_shape(name: &str, args: &[String]) -> Option<&'static str> {
+    let given_serve = args.first().is_some_and(|first| first == "serve");
+    match name {
+        "llama-server" if given_serve => {
+            Some("llama-server として起こされたのに serve を受け取りました")
+        }
+        "llama" if !given_serve => Some("llama として起こされたのに serve を受け取っていません"),
+        _ => None,
     }
 }
 
