@@ -123,8 +123,16 @@
   **⚠ 歩いたのは Windows だけ。** Mac 版の作り方は決めていない（ADR-0041 §決定5）。
 * ~~**上流を personacore 自身に起こさせる形** —— **本物の `llama` では歩いていない。**~~
   **→ 歩いた**（2026-09-25 / 下の §歩いた道 の「6.」。走ったままの差し替えは origin#2 の実機確認で本物の `llama` を使った）。
-  **⚠ 歩いていないのは、公式の配布物（winget の `ggml.llamacpp` / Releases の zip / llama.app）で入れた `llama` で起こす形**
-  —— この機の `llama` は `serve` を持つ一体型の CLI だが、入手元が分からない。
+  ~~**⚠ 歩いていないのは、公式の配布物（winget の `ggml.llamacpp` / Releases の zip / llama.app）で入れた `llama` で起こす形**
+  —— この機の `llama` は `serve` を持つ一体型の CLI だが、入手元が分からない。~~
+  **→ 3つのうち2つは、起こすところまでは歩いた**（2026-12-24 に訂正。入手元が分かった）。
+  **llama.app**: この機の `llama`（build 10679）は、2026-09-04 に llama.app のインストーラで入れたものだった
+  （PowerShell の履歴に残っていて、置き場所もインストーラの置き先と一致する）。**「6.」の回は公式の配布物で歩いていたことになる。**
+  ただし、この版の `llama serve` は、まだモデルを常駐サービスに載せない。
+  **Releases の zip**: `b13681` の Windows の CUDA 版を、`command` に `llama-server.exe` のパスを書いて起こした
+  （2026-12-24 / [ADR-0069](adr/0069-launch-llama-server-directly.md)）。確かめたのは準備完了と上流への照会まで。
+  **personacore を通した会話はしていない。**
+  **⚠ winget の `ggml.llamacpp` ではいまも歩いていない。**
   **以下の段落は F-4b-1 の時点の記録として残す**（「差し替えはまだ無い」は origin#2 で事実でなくなった）。
   上流を personacore 自身に起こさせる形（`--upstream <名前>` /
   [ADR-0042](adr/0042-the-executable-owns-the-upstream-it-starts.md) / 作業単位 F-4b-1）
@@ -353,7 +361,7 @@ content-length: 112
 
 **⚠ ここから下は 2026-09-25 に歩いた別の回である**（Issue origin#25 / 作業単位 F-4d）。
 **上の名乗りとの違い**——**日付が 2026-09-25**、**リビジョンは `fb865e9`**（zip の名前と中の exe の `--version` がこれを名乗る）、
-**PowerShell は 7.6.6**、**上流は personacore が自分で起こした `llama serve`**（この機の `llama` は `0.3.0-dev (build 10679)`。入手元は不明）、
+**PowerShell は 7.6.6**、**上流は personacore が自分で起こした `llama serve`**（この機の `llama` は `0.3.0-dev (build 10679)`。~~入手元は不明~~ **→ llama.app で入れたもの**。2026-12-24 に訂正）、
 **モデルは `Ministral-3-14B-Instruct-2512-Q4_K_M.gguf`**。**機・GPU・rustc は上の表のまま**（この回は pnpm と Node を使わない —— 配布物だけを使う）。
 
 ```powershell
@@ -377,7 +385,7 @@ pwsh ./scripts/package.ps1
 ### この回に確かめていないもの
 
 * **別の機。** 利用者の手元に、ローカル LLM が動く Windows の機は他に無い（2026-09-25）。**この機でしか歩いていない。**
-* **公式の配布物で入れた llama.cpp。** 上の §歩いていない道 のとおり。
+* ~~**公式の配布物で入れた llama.cpp。**~~ **→ この回の `llama` は llama.app のものだった**（2026-12-24 に訂正。上の §歩いていない道 のとおり）。
 * **`hf download`**（README の手順2）。
 * **署名の無い exe に SmartScreen の警告が出るか。** この機ではビルドした本人なので出ない。
 * **Mac。** Mac の zip の作り方は決めていない（ADR-0041 §決定5）。
