@@ -46,6 +46,8 @@
 **上流の面は2つの形のどちらか** —— 上流プロファイルで gguf を書いた面は personacore が
 `llama serve` を起こし（**起こす面**）、書いていない面は既に動いているサーバへ繋ぐだけ（**繋ぐ面**）
 （[ADR-0042](adr/0042-the-executable-owns-the-upstream-it-starts.md)）。
+新しい llama.cpp（モデルを常駐サービスに載せる版）では、`command` に `llama-server` を書く。
+その面は `serve` を付けずに起こす（[ADR-0069](adr/0069-launch-llama-server-directly.md)）。
 **personacore は頼まれない限り起こさない。** GPU を占有し続ける行為なので、起こすかどうかは
 利用者が決める（[04-environment.md](04-environment.md) / 頼む形は [scripts/README-start.md](../scripts/README-start.md)）。
 **繋ぐ面の上流はあとから起動してよく、personacore を起動し直す必要は無い。**

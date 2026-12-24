@@ -372,6 +372,10 @@ RUST_LOG=personacore=info,tower_http=debug
 **CUDA Toolkit v13.3 ＋ llama.cpp。** サブコマンド形式で、**正式名は `llama serve`**
 （`llama server` も受理される）。`llama --list-devices` は `CUDA0: RTX 4070 (12281 MiB)`。
 
+> **⚠ 新しい llama.cpp（公式のリリースでは b13465 以降）では、`llama serve` は常駐サービスを起こし、その子にモデルを載せる。**
+> personacore から起こす面は、`command` に `llama-server` を書く（`serve` を付けずに起こす）。
+> 測った内容と決定は [ADR-0069](adr/0069-launch-llama-server-directly.md)。
+
 **⚠ 数と根拠はここに写さない。権威は次の2つ:**
 
 * **[ADR-0038](adr/0038-what-personacore-requires-of-an-upstream.md)** ——
@@ -383,7 +387,7 @@ RUST_LOG=personacore=info,tower_http=debug
 
 - **⚠ `-ngl` を明示すると llama.cpp の自動フィットが無効になる**（プロセスは落ちない。止まるのは
   フィットだけ）。**MoE では `-ngl` ではなく `--n-cpu-moe N`** で、**N はエキスパートを CPU へ逃がす層数。**
-- **⚠ `llama serve` は 1 プロセス 1 モデル。`model` の欄を見ない。**
+- **⚠ `llama serve`（新しい版では `llama-server`）は 1 プロセス 1 モデル。`model` の欄を見ない。**
   **本文用とサブ用を別モデルにするなら 2 プロセス＝2 エンドポイントが要るが、
   personacore の設定にエンドポイントは1つしか無い**（`06-roadmap.md` の `G-3`）。
 - **⚠ 未知のエンドポイントの返し方が LM Studio と違う** —— **llama.cpp は 404、LM Studio は

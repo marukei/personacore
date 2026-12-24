@@ -120,6 +120,9 @@ const LAUNCH_CHAIN_END: &str = ".args(spec.extra_args())";
 /// **起こせなかったとき（`log: None`）に面へ書く理由**の宣言（`launch.rs` の非公開の定数）。
 const SPAWN_FAILED_KEY: &str = "const SPAWN_FAILED_REASON: &str =";
 
+/// **常駐サービス経由で載ったときの理由の頭**の宣言（`launch.rs` の非公開の定数 / 作業単位 A-27）。
+const RESIDENT_SERVICE_KEY: &str = "const RESIDENT_SERVICE_HEAD: &str =";
+
 /// README の「保存される場所」の節の見出し（表の名前の列を、定数と突き合わせる）。
 const STORAGE_SECTION: &str = "保存される場所";
 
@@ -1133,6 +1136,34 @@ fn the_distributed_readme_shows_the_spawn_failure_as_the_screen_does() {
     assert!(
         readme.contains(&format!("`{log_suffix}")),
         "{DIST_README} が、ログのファイル名が付く形 `{log_suffix}…）` を書いていない"
+    );
+}
+
+/// **常駐サービス経由の失敗を、画面に出るとおりの頭で書き、止めるのを先に案内していること**
+/// （ADR-0069 §決定3 / 作業単位 A-27 = marukei/personacore#95）。
+///
+/// 新しい llama.cpp を入れた人がいちばん踏みやすい失敗。**逆の順に直すと、残った常駐サービスが答えて
+/// 別の失敗になる**（実測）。
+#[test]
+fn the_distributed_readme_shows_the_resident_service_failure_and_stops_it_first() {
+    let launch = read_repo_file(LAUNCH_SOURCE);
+    let head = rust_string_after(&launch, RESIDENT_SERVICE_KEY).expect("理由の頭を拾えること");
+
+    let readme = dist_readme();
+    let shown = format!("`{FAILED_PREFIX}{head}…`");
+    let at = readme.find(&shown).unwrap_or_else(|| {
+        panic!("{DIST_README} が、常駐サービス経由の失敗の文面 {shown} を書いていない")
+    });
+    let after = &readme[at..];
+    let stop = after
+        .find("`llama service stop`")
+        .expect("常駐サービスの止め方を書くこと");
+    let direct = after
+        .find("`llama-server.exe`")
+        .expect("代わりに指定する実行ファイルを書くこと");
+    assert!(
+        stop < direct,
+        "{DIST_README} が、常駐サービスを止めるより先に llama-server.exe の指定を案内している"
     );
 }
 

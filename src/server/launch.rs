@@ -1,6 +1,9 @@
 //! **名指しされた `llama serve` を、実行ファイルが起こして止める**
 //! （[ADR-0042](../../docs/adr/0042-the-executable-owns-the-upstream-it-starts.md)
 //! §決定2 / §決定3 / §決定7 / 作業単位 F-4b-1 / F-4b-2）。
+//! **`command` が `llama-server` なら `serve` を付けずに起こす**
+//! （[ADR-0069](../../docs/adr/0069-launch-llama-server-directly.md) §決定1 / 作業単位 A-27）。
+//! **残った常駐サービスは止めない**（同 §決定4。止めるコマンドを言うだけ）。
 //!
 //! ```text
 //! App::bind_with
@@ -580,6 +583,9 @@ struct StartedUpstream {
     /// **依頼したモデルの綴りでは確かめない**——`llama serve` は `model` の欄を無視する
     /// （`B-45` / `C-18` と同じ根拠）。
     expected_name: String,
+    /// **`serve` を付けて起こしたか**（ADR-0069 §決定3）。**起こしたときに渡した引数から決める**
+    /// （記述から引き直さない——渡したものと読み方がずれる形を作らない）。
+    gave_serve: bool,
     /// 標準出力の落とし先の**ファイル名だけ**（応答に絶対パスを載せない）。
     out_log: String,
     /// 標準エラーの落とし先の**ファイル名だけ**。
@@ -834,6 +840,7 @@ fn spawn_watch(
         // **ログに出す形で持つ**（番人はこの綴りを行に載せるだけ / 作業単位 B-71）。
         endpoint_for_log: endpoint_for_log(started.endpoint()),
         expected_name: started.expected_name.clone(),
+        gave_serve: started.gave_serve,
         out_log: started.out_log.clone(),
         err_log: started.err_log.clone(),
         clients: armed.clients.clone(),
@@ -977,15 +984,25 @@ fn spawn_one(launch: &ProfileLaunch, log_dir: &Path) -> Result<StartedUpstream, 
     let (out_name, err_name, out, err) = prepare_logs(log_dir, &label, &stamp)?;
 
     // **引数の形は `F-9` と同じ**（`llama serve -m <gguf> --host <h> --port <p> <args…>`）。
+    // **`command` が `llama-server` なら `serve` だけを付けない**
+    // （`llama-server -m <gguf> --host <h> --port <p> <args…>` / ADR-0069 §決定1。
+    // 判定は `upstreams::command_names_llama_server`。ほかの形と順は変えない）。
     //
     // **`--host` / `--port` は `endpoint` から作って必ず渡す**（`args` に書かせない。
     // 書けば `upstreams` の検証が止める / 作業単位 F-4b-2）。
     // **引用符は足さない**——`Command` は引数を1つずつ渡すので、
     // **空白を含む gguf のパスがそこで割れることは無い**
     // （PowerShell の `Start-Process` はそれができず、`F-9` は手で囲っていた）。
+    //
+    // **`"serve"` はリテラルのまま `.arg` で渡す**——`tests/distribution.rs` の
+    // `the_distributed_readme_names_the_command_the_executable_actually_runs` が、この並びの
+    // リテラルの `.arg("…")` を読んで配布物の README（既定の `llama` の起こし方）と突き合わせる。
+    let gave_serve = spec.gives_serve();
     let mut command = Command::new(spec.command());
+    if gave_serve {
+        command.arg("serve");
+    }
     command
-        .arg("serve")
         .arg("-m")
         .arg(spec.gguf())
         .arg("--host")
@@ -1033,6 +1050,7 @@ fn spawn_one(launch: &ProfileLaunch, log_dir: &Path) -> Result<StartedUpstream, 
             .gguf()
             .file_name()
             .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
+        gave_serve,
         out_log: out_name,
         err_log: err_name,
         watch: None,
@@ -1223,6 +1241,51 @@ fn prepare_logs(
 // 載るのを待つ
 // ----------------------------------------------------------------------
 
+/// **常駐サービス経由と読んだときの理由の頭**（ADR-0069 §決定3）。
+///
+/// 配布物の README が同じ綴りを書いている（`tests/distribution.rs` がこの宣言を読んで突き合わせる）。
+const RESIDENT_SERVICE_HEAD: &str = "この llama は、モデルを常駐サービスに載せる版です";
+
+/// **その直し方。止めるのが先**——常駐サービスが残ったまま `llama-server` で起こすと、
+/// 同じポートで常駐サービスが答え続け、「別のモデル」の失敗になる（2026-12-24 に実測）。
+const RESIDENT_SERVICE_ADVICE: &str = "常駐サービスをほかで使っていなければ llama service stop で止めてから、プロファイルの command に llama-server を指定してください";
+
+/// **名乗った名前が期待と違うとき、それをどう読むか**（ADR-0069 §決定3 / 作業単位 A-27 =
+/// marukei/personacore#95）。**どちらも失敗のまま**（照合は緩めない / §決定2）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NameMismatch {
+    /// **常駐サービス経由で載った**——名乗った名前が「期待から末尾の `.gguf` を除いたもの」で、
+    /// しかも `serve` を付けて起こした（新しい llama.cpp の `llama serve` がこの形を返す）。
+    ResidentService,
+    /// **別のモデルが載った**（今までの読み方）。
+    OtherModel,
+}
+
+impl NameMismatch {
+    /// **食い違いを読む。純粋関数。**
+    fn of(answered: &str, expected: &str, gave_serve: bool) -> Self {
+        if gave_serve && expected.strip_suffix(".gguf") == Some(answered) {
+            Self::ResidentService
+        } else {
+            Self::OtherModel
+        }
+    }
+
+    /// **画面と API に出す理由。純粋関数。**
+    ///
+    /// **載せるのは名前（ファイル名）だけで、置き場所は載せない**（今までの文面と同じ基準）。
+    fn reason(self, answered: &str, expected: &str) -> String {
+        match self {
+            Self::ResidentService => format!(
+                "{RESIDENT_SERVICE_HEAD}（{answered}／期待は {expected}）。{RESIDENT_SERVICE_ADVICE}"
+            ),
+            Self::OtherModel => {
+                format!("上流が別のモデルを名乗っています（{answered}／期待は {expected}）")
+            }
+        }
+    }
+}
+
 struct FaceWatcher {
     child: Arc<tokio::sync::Mutex<Child>>,
     faces: Vec<ModelFace>,
@@ -1230,6 +1293,8 @@ struct FaceWatcher {
     /// 作業単位 B-71）。**行に載せる以外に使わない**（送信の宛先はクライアントが持つ）。
     endpoint_for_log: String,
     expected_name: String,
+    /// `serve` を付けて起こしたか（[`StartedUpstream::gave_serve`]）。
+    gave_serve: bool,
     out_log: String,
     err_log: String,
     clients: FaceClients,
@@ -1244,7 +1309,7 @@ impl FaceWatcher {
     /// |---|---|
     /// | **子が自分で終了した** | 即「失敗」（終了コードとログの名前を添える）。**死んだ書き手を待たない** |
     /// | **一覧が gguf の名前を名乗った** | 「準備完了」。**その往復の観測をそのまま採る**（往復を増やさない） |
-    /// | **一覧が別の名前を名乗った** | 即「失敗」（載ったのは別のモデル） |
+    /// | **一覧が別の名前を名乗った** | 即「失敗」（載ったのは別のモデル。`.gguf` を除いた名前を `serve` の子が名乗ったら、常駐サービス経由と言う / [`NameMismatch`]） |
     /// | **まだ答えない** | 待つ。[`PROGRESS_INTERVAL`] ごとに `info`、[`LOAD_CEILING`] を超えたら `warn` 1本 |
     ///
     /// # ⚠ 決着したら、この番人は帰る（**`ready` は張り付く**）
@@ -1319,18 +1384,27 @@ impl FaceWatcher {
                     return;
                 }
                 Some(other) => {
-                    let reason = format!(
-                        "上流が別のモデルを名乗っています（{other}／期待は {}）",
-                        self.expected_name
-                    );
-                    tracing::warn!(
-                        upstream_face = %label,
-                        upstream_endpoint = %self.endpoint_for_log,
-                        upstream_answered_name = %other,
-                        upstream_expected_name = %self.expected_name,
-                        upstream_log = %self.out_log,
-                        "起こした上流に別のモデルが載っています"
-                    );
+                    // **照合は緩めない**（ADR-0069 §決定2）。**読み方を替えるのは文面だけ**（§決定3）。
+                    let mismatch = NameMismatch::of(other, &self.expected_name, self.gave_serve);
+                    let reason = mismatch.reason(other, &self.expected_name);
+                    match mismatch {
+                        NameMismatch::ResidentService => tracing::warn!(
+                            upstream_face = %label,
+                            upstream_endpoint = %self.endpoint_for_log,
+                            upstream_answered_name = %other,
+                            upstream_expected_name = %self.expected_name,
+                            upstream_log = %self.out_log,
+                            "起こした llama がモデルを常駐サービスに載せました。{RESIDENT_SERVICE_ADVICE}"
+                        ),
+                        NameMismatch::OtherModel => tracing::warn!(
+                            upstream_face = %label,
+                            upstream_endpoint = %self.endpoint_for_log,
+                            upstream_answered_name = %other,
+                            upstream_expected_name = %self.expected_name,
+                            upstream_log = %self.out_log,
+                            "起こした上流に別のモデルが載っています"
+                        ),
+                    }
                     self.mark_failed(&reason);
                     return;
                 }
@@ -1392,6 +1466,78 @@ impl FaceWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **常駐サービス経由と読むのは、「`.gguf` を除いた名前」かつ「`serve` を付けた」ときだけ**
+    /// （ADR-0069 §決定3 / 作業単位 A-27 = marukei/personacore#95）。
+    #[test]
+    fn only_the_stem_answered_to_serve_is_read_as_the_resident_service() {
+        assert_eq!(
+            NameMismatch::of("planted", "planted.gguf", true),
+            NameMismatch::ResidentService
+        );
+        // **`llama-server` で起こしたなら、同じ名前でも別のモデルと言う**（常駐サービスは居ない）。
+        assert_eq!(
+            NameMismatch::of("planted", "planted.gguf", false),
+            NameMismatch::OtherModel
+        );
+        // **別の名前は、`serve` を付けていても別のモデル。**
+        for answered in [
+            "planted-else",
+            "plante",
+            "planted.gguf.gguf",
+            "PLANTED",
+            "planted.",
+            "",
+        ] {
+            assert_eq!(
+                NameMismatch::of(answered, "planted.gguf", true),
+                NameMismatch::OtherModel,
+                "{answered:?}"
+            );
+        }
+        // **期待が `.gguf` で終わらないなら、剥がす先が無い。**
+        assert_eq!(
+            NameMismatch::of("planted", "planted", true),
+            NameMismatch::OtherModel
+        );
+        // **末尾だけを剥がす**（途中の `.gguf` は名前の一部）。
+        assert_eq!(
+            NameMismatch::of("a.gguf.b", "a.gguf.b.gguf", true),
+            NameMismatch::ResidentService
+        );
+    }
+
+    /// **常駐サービスの文面は、3つのことを言う**（ADR-0069 §決定3）。
+    ///
+    /// **今までの文面は、名乗った名前と期待を言う**（`tests/upstream_launch.rs` の
+    /// `an_upstream_that_names_another_model_is_reported_as_failed` が見る綴りと同じ向き）。
+    #[test]
+    fn each_mismatch_says_what_it_means() {
+        let resident = NameMismatch::ResidentService.reason("planted", "planted.gguf");
+        for said in [
+            "常駐サービス",
+            "llama-server",
+            "llama service stop",
+            "command",
+        ] {
+            assert!(resident.contains(said), "{said:?} を言うこと: {resident}");
+        }
+        assert!(
+            !resident.contains("別のモデル"),
+            "常駐サービスを別のモデルと言わないこと: {resident}"
+        );
+        // **止めるのが先、指定するのが後**（逆の順に直すと、残った常駐サービスが答えて別の失敗になる）。
+        assert!(
+            resident.find("llama service stop") < resident.find("llama-server"),
+            "常駐サービスを止めることを先に言うこと: {resident}"
+        );
+
+        let other = NameMismatch::OtherModel.reason("planted-else", "planted.gguf");
+        assert_eq!(
+            other,
+            "上流が別のモデルを名乗っています（planted-else／期待は planted.gguf）"
+        );
+    }
 
     /// **`FaceState::all_labels` に数え漏れが無い**（作業単位 P-2a）。
     ///

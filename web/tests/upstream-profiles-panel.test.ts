@@ -2958,7 +2958,11 @@ describe("旗と値を1行に書いた引数", () => {
       [WINDOW_NOTE],
     ]);
     // **実行ファイルを書かないときに何を起こすか**と、**待ち受ける場所が何か**も、その欄の隣で言う。
-    expect(notesNear(fieldOf(MAIN_LEGEND, "実行ファイル（command）"))).toEqual(["空にすると書かず、llama を起こします。"]);
+    // **新しい llama.cpp で何を書くか**も同じ欄の隣で言う（ADR-0069 / 作業単位 A-27）。
+    expect(notesNear(fieldOf(MAIN_LEGEND, "実行ファイル（command）"))).toEqual([
+      "空にすると書かず、llama を起こします。",
+      "新しい llama.cpp（モデルを常駐サービスに載せる版）では、llama-server を指定します。",
+    ]);
     // **宛先に何を書くか**（作業単位 B-68 / Issue origin#97）も同じ欄の隣で言う。
     expect(notesNear(fieldOf(MAIN_LEGEND, ENDPOINT_LAUNCH))).toEqual([
       "起こした llama がここで待ち受けます。この機の中（127.0.0.1 / localhost / ::1）だけです。",
