@@ -39,6 +39,8 @@
   // **綴りは1箇所**（`router.ts`）。空状態の案内が指す先も、ナビと同じ入口から作る。
   import { hrefFor, labelFor } from "./router";
   import ProposalPrompt from "./ProposalPrompt.svelte";
+  import ReplyMarks from "./ReplyMarks.svelte";
+  import { boundsAmong, seenOf, type ReplyTarget, type SentEntry } from "./replyMarks";
   import SessionPicker from "./SessionPicker.svelte";
 
   let {
@@ -183,16 +185,31 @@
    * **失敗した回も消さない。** サーバは保存していない（`src/server/relay.rs`）が、
    * **画面から消すと「何が起きたか」が消える。** 残したうえで、
    * 保存されていないことを明示する。
+   *
+   * **`key` は回を見分ける番号**（送った順に増える / 作業単位 A-29b）。返答の印の範囲を決めるのに使い
+   * （`sentTarget`）、並べるときの鍵にもする。**鍵にするのは、部品が隣の回へずれないため** —— 部品は作られたときの
+   * 回を覚えるので、位置で並べると、前の回を落として後の回が詰まったときに、後の回の返答の下に前の回の部品が残る。
+   * **その経路はある:** `reloadLanded` が読み直しを待つ間も送れて、読み直しが返ると `turns.splice` で前の回の往復が
+   * 落ち、その後に送った回が詰まる。**位置へ戻しても、いまのテストはどれも赤にならない**（A-29b の変異検査で実測）。
+   * ずれて残った部品が**まだ番号を引き当てていなければ**、`turns` から消えた回の鍵で範囲を問い、`boundsAmong` が
+   * それに決めさせない（`of: 0`）ので、取り違えない。**この2つは互いを隠す。** 引き当て済みの部品がずれた場合は、
+   * `of: 0` では止まらない —— **止めるのはこの鍵だけ**なので、位置へ戻さないこと。
    */
   type Turn =
-    | { role: "user"; text: string }
-    | {
+    | { key: number; role: "user"; text: string }
+    | ({
+        key: number;
         role: "assistant";
         /** **生出力そのもの。** 分解は表示のときにだけ行う。 */
         raw: string;
         /** `null` は受信中。 */
         outcome: StreamOutcome | null;
-      };
+        /** 送った相手（この回の印は、この相手の会話へ付ける）。 */
+        character: string;
+      } & Omit<SentEntry, "key" | "raw">);
+
+  /** 次の回の `key`。 */
+  let turnKeys = 0;
 
   let characters = $state<CharacterView[] | null>(null);
   /** **しまったキャラクターの数**（作業単位 A-10）。相手が居ないときの文言を分けるためだけに持つ。 */
@@ -784,8 +801,20 @@
     }
 
     draft = "";
-    turns.push({ role: "user", text });
-    const index = turns.push({ role: "assistant", raw: "", outcome: null }) - 1;
+    turns.push({ key: ++turnKeys, role: "user", text });
+    // **返答の印のために、送る前に見えていた会話の最後の番号を残す**（作業単位 A-29b / `replyMarks.ts` の `boundsAmong`）。
+    const index =
+      turns.push({
+        key: ++turnKeys,
+        role: "assistant",
+        raw: "",
+        outcome: null,
+        character,
+        userText: text,
+        sessionId: null,
+        messageId: null,
+        seen: history === null ? null : seenOf(history.sessionId, history.messages),
+      }) - 1;
 
     controller = new AbortController();
     startedAt = Date.now();
@@ -820,6 +849,12 @@
             // **表示している過去と突き合わせる**（`historyNotice` の doc）。
             // 過去を出していなければ（`@new`・会話ゼロ）、食い違う相手が無い。
             const landedId = sessionIdOf(character, landed);
+            // **この回の返答が保存される会話**（印を付けるときに読む / 作業単位 A-29b）。
+            // 別のキャラクターを名乗った回（下）は残さない —— どこに保存されたか分からない。
+            const turn = turns[index];
+            if (turn?.role === "assistant") {
+              turn.sessionId = landedId;
+            }
             if (history !== null && landedId !== null) {
               if (landedId !== history.sessionId) {
                 landedElsewhere = landedId;
@@ -828,6 +863,11 @@
               }
             }
             return;
+          }
+          // **この回の返答がどの会話に保存されたかは、もう言えない**（印を付けさせない / 作業単位 A-29b）。
+          const turn = turns[index];
+          if (turn?.role === "assistant") {
+            turn.sessionId = null;
           }
           // **積み上げない。** いちばん新しい着地について1本だけ言う。
           // **⚠ 「いま固定しているか」は言わない**（doc / 状態の権威は `p.wire` の側）。
@@ -863,6 +903,50 @@
     if (landedElsewhere !== null) {
       void reloadLanded(character, landedElsewhere, index, isPersisted(outcome));
     }
+  }
+
+  /**
+   * **この画面で送り、保存まで届いた返答に印を付ける相手**（作業単位 A-29b / 判断は `replyMarks.ts`）。
+   *
+   * 番号は部品が開いたときに引き当てる。範囲は**引き当てる時点の**この画面の回から決める（`boundsAmong`）——
+   * 先に引き当てた回の番号が、後の回の範囲を狭める。引き当てた番号は、その回に書き戻す。
+   */
+  function sentTarget(turn: Extract<Turn, { role: "assistant" }>): ReplyTarget {
+    return {
+      kind: "sent",
+      sessionId: turn.sessionId,
+      userText: turn.userText,
+      raw: turn.raw,
+      bounds: () => boundsAmong(sentEntries(), turn.key),
+      onLocated: (messageId) => {
+        turn.messageId = messageId;
+      },
+    };
+  }
+
+  /**
+   * **引き当てに数える、この画面の回。保存まで届いた回だけ**（作業単位 A-29b）。
+   *
+   * 受信中の回・保存されなかった回（中止・失敗・打ち切り）は、会話に1行も書かれていない。
+   * **数えると、同じ文面の回の数（`of`）が実際より1つ多くなる。** たとえば全文が届いた後に
+   * `[DONE]` の前で中止した回と、同じ発言で同じ返答が来て保存された回が並ぶと、後の回は
+   * 「同じ文面の回は2つ、自分は2番目」になり、**ほかの画面が書いた同じ組を自分の返答として引き当てる。**
+   */
+  function sentEntries(): SentEntry[] {
+    return turns.flatMap((turn) =>
+      turn.role === "assistant" && turn.outcome !== null && isPersisted(turn.outcome)
+        ? [
+            {
+              key: turn.key,
+              sessionId: turn.sessionId,
+              messageId: turn.messageId,
+              seen: turn.seen,
+              userText: turn.userText,
+              raw: turn.raw,
+            },
+          ]
+        : [],
+    );
   }
 
   function onKeydown(event: KeyboardEvent): void {
@@ -1192,6 +1276,16 @@
           {:else}
             <span class="who">相手</span>
             {@render replyBody(message.raw_content)}
+            <!-- **返答の印**（作業単位 A-29b / `ReplyMarks.svelte`）。**利用者の発言には出さない。** -->
+            <ReplyMarks
+              {handle}
+              target={{
+                kind: "known",
+                sessionId: history.sessionId,
+                messageId: message.id,
+                marks: message.marks ?? [],
+              }}
+            />
           {/if}
         </li>
       {/each}
@@ -1221,7 +1315,7 @@
     **⚠ 値を見ない形では、`off` も `assertive` も 846 全緑を通り抜けた**（D-11b のレビューが実測）。
   -->
   <ol class="turns" aria-live="polite">
-    {#each turns as turn, index (index)}
+    {#each turns as turn (turn.key)}
       <li class={turn.role}>
         {#if turn.role === "user"}
           <span class="who">あなた</span>
@@ -1296,6 +1390,13 @@
             <p class="note">
               この回はサーバに保存されていません（あなたの発言も含めて履歴に残りません）。
             </p>
+          {:else}
+            <!--
+              **保存まで届いた返答にだけ、印の操作を置く**（作業単位 A-29b / `ReplyMarks.svelte`）。
+              受信中の回・保存されなかった回には付ける相手が無い。番号は開いたときに会話を読んで引き当てる。
+              **部品の囲みは `aria-live="off"`** —— この一覧は受信の本文を告げる囲みなので。
+            -->
+            <ReplyMarks handle={turn.character} target={sentTarget(turn)} />
           {/if}
         {/if}
       </li>
