@@ -52,7 +52,15 @@ let sessions: SessionSummaryView[];
 let nextId: number;
 
 function message(id: number, role: "user" | "assistant", raw: string): MessageView {
-  return { id, role, dialogue: null, narration: null, raw_content: raw, created_at: "2026-09-26T00:00:00Z" };
+  return {
+    id,
+    role,
+    dialogue: null,
+    narration: null,
+    raw_content: raw,
+    created_at: "2026-09-26T00:00:00Z",
+    origin: null,
+  };
 }
 
 function summary(id: number, count: number, first: string): SessionSummaryView {

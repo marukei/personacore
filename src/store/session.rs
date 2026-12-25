@@ -74,11 +74,35 @@ pub struct OpeningText {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessagePage {
     /// **古い順**（画面は上から古い順に積む）。
-    pub messages: Vec<Message>,
+    pub messages: Vec<PagedMessage>,
     /// **このページより古いメッセージが残っているか。**
     ///
     /// 1件多く頼んで決める——総数との差で決めると、読んでいる間に増えた分で狂う。
     pub has_older: bool,
+}
+
+/// 会話を見せる口の1件（[`MessagePage::messages`]）。**メッセージと、保存された出どころ。**
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PagedMessage {
+    /// メッセージそのもの（会話を組み立てる経路が読むのと同じ型）。
+    pub message: Message,
+    /// **`message.origin` の列の中身**（[ADR-0070](../../docs/adr/0070-each-reply-remembers-what-made-it.md) §決定5）。
+    pub origin: StoredOrigin,
+}
+
+/// **`message.origin` に保存されていたもの**（ADR-0070 §決定1・5 / 作業単位 A-28 = marukei/personacore#98）。
+///
+/// **この層は JSON として読まない**（形を決めているのは `server` の側）。ここで分けるのは
+/// 「無い」「文字列として読めた」「文字列として読めない」の3つだけで、**どれでもエラーにしない** ——
+/// 壊れた1行が、会話を見せる口ごと止めないように（§決定5）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredOrigin {
+    /// `NULL`（利用者の発言・この列より前の返答・出どころを組み立てられなかった返答）。
+    Absent,
+    /// 文字列として読めた（JSON として正しいかは確かめていない）。
+    Text(String),
+    /// **文字列として読めなかった**（BLOB・数値・UTF-8 でない値を直接書いた行）。
+    Unreadable,
 }
 
 /// 本文のプロンプトに渡す会話履歴の窓（[`Store::recent_history`] / ADR-0063 / 作業単位 A-17）。
@@ -273,8 +297,10 @@ const SELECT_SESSION_BY_ID: &str = "SELECT id, character_id, label, created_at, 
      FROM session WHERE id = ? AND character_id = ?";
 
 /// メッセージの追加。`raw_content` は NOT NULL なので省略できない。
+///
+/// `origin` は返答の出どころ（ADR-0070 §決定1）。**利用者の発言と、出どころを組み立てられなかった返答は `NULL`。**
 const INSERT_MESSAGE: &str = "INSERT INTO message \
-     (session_id, role, dialogue, narration, raw_content) VALUES (?, ?, ?, ?, ?)";
+     (session_id, role, dialogue, narration, raw_content, origin) VALUES (?, ?, ?, ?, ?, ?)";
 
 /// 直近 N 件のメッセージ。**新しい順に取り出して呼び出し側で反転する。**
 ///
@@ -324,7 +350,15 @@ const COUNT_SESSIONS: &str = "SELECT count(*) FROM session WHERE character_id = 
 ///
 /// **`<` であって `<=` ではない。** カーソルはいま画面の先頭にある行なので、
 /// それを含めると境目の1件が2回出る。並びの権威は `id`（`SELECT_RECENT_MESSAGES` と同じ理由）。
-const SELECT_MESSAGE_PAGE: &str = "SELECT id, role, dialogue, narration, raw_content, created_at \
+///
+/// # `origin` を読むのはこの SELECT だけ（ADR-0070 §決定5）
+///
+/// **会話を組み立てる経路（`SELECT_RECENT_MESSAGES` ほか）はこの列を読まない。** 読めない値を直接書いた行が
+/// あっても、会話は続けられる。ここでも**型で分けてから読む**（`origin_type`）——文字列でない値を `String` として
+/// 読もうとすると、その1行でページ全体が `Err` になる。
+const SELECT_MESSAGE_PAGE: &str = "SELECT id, role, dialogue, narration, raw_content, created_at, \
+         typeof(origin) AS origin_type, \
+         CASE WHEN typeof(origin) = 'text' THEN origin END AS origin_text \
      FROM message WHERE session_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3";
 
 /// そのセッションのメッセージの総数（上限で切らない）。
@@ -556,7 +590,8 @@ impl Store {
         // （外部キーが無効化されていても成立する）。
         touch_session(&mut *tx, session_id).await?;
 
-        let id = insert_message(&mut *tx, session_id, message).await?;
+        // **1件だけ書く口は出どころを持たない**（返答の出どころは往復を書く口だけが書く / ADR-0070 §決定1）。
+        let id = insert_message(&mut *tx, session_id, message, None).await?;
 
         tx.commit().await.map_err(StoreError::Query)?;
 
@@ -623,6 +658,23 @@ impl Store {
         user: &NewMessage,
         reply: &NewMessage,
     ) -> Result<AppendedTurn, StoreError> {
+        self.append_turn_with_origin(session_id, user, reply, None)
+            .await
+    }
+
+    /// [`Self::append_turn`] と同じ。**そのうえ返答の行に出どころを書く**
+    /// （[ADR-0070](../../docs/adr/0070-each-reply-remembers-what-made-it.md) §決定1 / 作業単位 A-28 = marukei/personacore#98）。
+    ///
+    /// **利用者の発言の行には書かない**（引数を受ける口が無い —— 利用者の行の `NULL` は呼び出し側の規律ではなく形で決まる）。
+    /// `reply_origin` が `None` なら返答の行も `NULL`（出どころを組み立てられなかった回も、往復は保存する / §決定5）。
+    /// **中身は確かめない**（形を決めているのは `server` の側。この層は1つの文字列として書くだけ）。
+    pub async fn append_turn_with_origin(
+        &self,
+        session_id: SessionId,
+        user: &NewMessage,
+        reply: &NewMessage,
+        reply_origin: Option<&str>,
+    ) -> Result<AppendedTurn, StoreError> {
         // **DB に触る前に検証する。** ここを `touch_session` より後へ下げると、形が不正な呼び出しが
         // 毎回 SQLite の書きロックを取ってから弾かれ、裏方の抽出書き込みと重なる設計
         // （CLAUDE.md）で `busy_timeout` を無駄に食う。加えて宛先も不正なとき、
@@ -645,8 +697,8 @@ impl Store {
         // `append_message` と同じく、対象が無ければ書き込む前に打ち切る。
         touch_session(&mut *tx, session_id).await?;
 
-        let user_id = insert_message(&mut *tx, session_id, user).await?;
-        let reply_id = insert_message(&mut *tx, session_id, reply).await?;
+        let user_id = insert_message(&mut *tx, session_id, user, None).await?;
+        let reply_id = insert_message(&mut *tx, session_id, reply, reply_origin).await?;
 
         tx.commit().await.map_err(StoreError::Query)?;
 
@@ -863,7 +915,10 @@ impl Store {
         let mut messages = Vec::with_capacity(rows.len().min(wanted));
         // SQL は新しい順。**余った1件（いちばん古い）を落としてから**、時系列順に戻す。
         for row in rows.iter().take(wanted).rev() {
-            messages.push(message_from_row(row, session_id)?);
+            messages.push(PagedMessage {
+                message: message_from_row(row, session_id)?,
+                origin: stored_origin_from_row(row),
+            });
         }
         Ok(MessagePage {
             messages,
@@ -993,6 +1048,7 @@ async fn insert_message<'e, E>(
     executor: E,
     session_id: SessionId,
     message: &NewMessage,
+    origin: Option<&str>,
 ) -> Result<MessageId, StoreError>
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
@@ -1004,6 +1060,7 @@ where
         .bind(message.narration.as_deref())
         // **`raw_content` は常に書き込む。** 分解できたかどうかに関わらず保持する。
         .bind(message.raw_content.as_str())
+        .bind(origin)
         .execute(executor)
         .await
         .map_err(StoreError::Query)?;
@@ -1061,6 +1118,33 @@ fn message_from_row(row: &SqliteRow, session_id: SessionId) -> Result<Message, S
         raw_content: row.try_get("raw_content").map_err(StoreError::Query)?,
         created_at: row.try_get("created_at").map_err(StoreError::Query)?,
     })
+}
+
+/// `origin` の列を3つに分ける（[`StoredOrigin`]）。**エラーにしない**（ADR-0070 §決定5）。
+///
+/// 列は `SELECT_MESSAGE_PAGE` の `origin_type` / `origin_text`。読めなかった理由は値を載せずに `debug` へ
+/// （値は利用者の環境の綴りを含みうる。`warn` は会話を見せる口が1行出す）。
+fn stored_origin_from_row(row: &SqliteRow) -> StoredOrigin {
+    let kind: Result<String, _> = row.try_get("origin_type");
+    match kind.as_deref() {
+        Ok("null") => StoredOrigin::Absent,
+        Ok("text") => match row.try_get::<Option<String>, _>("origin_text") {
+            Ok(Some(text)) => StoredOrigin::Text(text),
+            Ok(None) => StoredOrigin::Unreadable,
+            Err(err) => {
+                tracing::debug!(error = %err, "message.origin を文字列として読めませんでした");
+                StoredOrigin::Unreadable
+            }
+        },
+        Ok(other) => {
+            tracing::debug!(stored_type = %other, "message.origin が文字列ではありません");
+            StoredOrigin::Unreadable
+        }
+        Err(err) => {
+            tracing::debug!(error = %err, "message.origin の型を読めませんでした");
+            StoredOrigin::Unreadable
+        }
+    }
 }
 
 /// `Role` の DB 表現。**`migrations/0001_initial.sql` の

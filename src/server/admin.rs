@@ -125,14 +125,16 @@ use crate::domain::{
     AttributeKey, AttributeSet, AttributeValue, AxisCandidateState, AxisDiscoverySlots,
     AxisTrialFailure, Character, CharacterAttribute, CharacterColumn, CharacterEntry,
     CharacterUpdate, DisplayName, DriftDelta, DriftModeSource, FieldUpdate, Handle, Memory,
-    MemoryCategory, MemoryColumn, MemoryContent, MemoryEntry, MemoryId, Message, MessageId,
-    NewMemory, OutputFormat, Persona, ResolvedDriftMode, ResponseLength, Role, StatAlloc, StatAxis,
+    MemoryCategory, MemoryColumn, MemoryContent, MemoryEntry, MemoryId, MessageId, NewMemory,
+    OutputFormat, Persona, ResolvedDriftMode, ResponseLength, Role, StatAlloc, StatAxis,
     StatDriftMode, StatScale, Subject, SupersededMemory, UnreadableCharacter, UnreadableMemory,
 };
 use crate::store::{
     AttributeRevision, AxisCandidate, CharacterSettings, DriftVoteRecord, DriftVoteTally,
-    MessagePage, SessionSummary, StoreError, StoredDriftCharge,
+    MessagePage, PagedMessage, SessionSummary, StoreError, StoredDriftCharge,
 };
+
+use super::reply_origin::ReplyOrigin;
 
 /// 本文を読めなかったときにログへ残す入口のラベル（**応答には載らない**）。
 const ENDPOINT: &str = "admin";
@@ -1665,13 +1667,21 @@ pub(super) struct MessageView {
     narration: Option<String>,
     raw_content: String,
     created_at: DateTime<Utc>,
+    /// **返答を何で作ったか**（[ADR-0070](../../docs/adr/0070-each-reply-remembers-what-made-it.md) §決定2・6 /
+    /// 作業単位 A-28）。**利用者の発言と、残っていない返答は `null`**（この欄より前の返答・組み立てられなかった回）。
+    /// **読めない値も `null`**（`warn` を1行出す / §決定5）。
+    #[schema(required = true)]
+    origin: Option<ReplyOrigin>,
 }
 
-impl From<Message> for MessageView {
-    fn from(message: Message) -> Self {
+impl From<PagedMessage> for MessageView {
+    fn from(paged: PagedMessage) -> Self {
+        let PagedMessage { message, origin } = paged;
         Self {
             id: message.id.get(),
             role: role_to_wire(message.role),
+            // **読むのはこの口だけ**（会話を組み立てる経路は列を読まない / §決定5）。
+            origin: ReplyOrigin::decode(message.id.get(), message.role, &origin),
             dialogue: message.dialogue,
             narration: message.narration,
             raw_content: message.raw_content,

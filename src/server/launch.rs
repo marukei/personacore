@@ -370,9 +370,14 @@ impl LaunchPlan {
     /// まだ載っていないのだから、聞けば必ず「答えなし」になる。
     #[must_use]
     pub fn launches_face(&self, face: ModelFace) -> bool {
+        self.carrier(face).is_some()
+    }
+
+    /// **その面を担う子の記述**（起こさない面なら `None` / ADR-0070 §決定2 の出どころの材料）。
+    pub(in crate::server) fn carrier(&self, face: ModelFace) -> Option<&ProfileLaunch> {
         self.launches
             .iter()
-            .any(|launch| launch.faces().contains(&face))
+            .find(|launch| launch.faces().contains(&face))
     }
 
     /// **自分の待ち受けを取りに行く面を、起こす前に見つける。純粋関数**

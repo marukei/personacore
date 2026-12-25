@@ -113,6 +113,7 @@ enum やスキーマで軸を固定すると、実験のたびにマイグレー
 | `narration` | 構造化出力の分解結果（地の文） |
 | `raw_content` | **パース前の生出力** |
 | `created_at` | |
+| `origin` | 返答を何で作ったか（JSON。`assistant` の行だけ。分からなければ `NULL` / [ADR-0070](adr/0070-each-reply-remembers-what-made-it.md)）。**会話の組み立てでは読まない** |
 
 > **メッセージの時系列は `id` 昇順で表現している。**
 > `message.id` は `AUTOINCREMENT` 付きの `INTEGER PRIMARY KEY` なので、

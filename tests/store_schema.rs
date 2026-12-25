@@ -6063,3 +6063,92 @@ async fn agreement_source_session_must_exist() {
         "未知の source_session_id",
     );
 }
+
+/// **`0020` は既存の行を `NULL`（分からない）のまま残し、会話の経路も見せる口もそのまま読める**
+/// （ADR-0070 §決定1 / 作業単位 A-28 = marukei/personacore#98）。
+///
+/// **推測で埋めない**ので、移行の後の `origin` は全部 `NULL`。見せる口は「無い」と言う。
+#[tokio::test]
+async fn the_origin_column_leaves_existing_messages_null() {
+    let dir = tempfile::tempdir().expect("一時ディレクトリを作成できること");
+    let path = dir.path().join("legacy.sqlite");
+
+    {
+        let (_subset, pool) = apply_migrations_up_to(&path, 19).await;
+        sqlx::query(
+            "INSERT INTO character (id, handle, display_name, base_persona) VALUES (3, 'aoi', '葵', '静かな司書。')",
+        )
+        .execute(&pool)
+        .await
+        .expect("キャラクターを入れられること");
+        sqlx::query("INSERT INTO session (id, character_id) VALUES (7, 3)")
+            .execute(&pool)
+            .await
+            .expect("セッションを入れられること");
+        for (id, role, raw) in [
+            (11_i64, "user", "こんにちは"),
+            (12, "assistant", "「やあ」"),
+        ] {
+            sqlx::query(
+                "INSERT INTO message (id, session_id, role, raw_content) VALUES (?, 7, ?, ?)",
+            )
+            .bind(id)
+            .bind(role)
+            .bind(raw)
+            .execute(&pool)
+            .await
+            .expect("メッセージを入れられること");
+        }
+        pool.close().await;
+    }
+
+    let store = Store::connect(&path)
+        .await
+        .expect("0020 を当てて開けること");
+    let kinds: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, typeof(origin) FROM message ORDER BY id")
+            .fetch_all(store.pool())
+            .await
+            .expect("列を読めること");
+    assert_eq!(
+        kinds,
+        vec![(11, "null".to_owned()), (12, "null".to_owned())]
+    );
+
+    let aoi = store
+        .find_character_by_handle(&Handle::parse("aoi").expect("正当な名前であること"))
+        .await
+        .expect("キャラクターを引けること")
+        .expect("キャラクターが在ること");
+    let session = store
+        .find_session(aoi.id, 7)
+        .await
+        .expect("会話を引けること")
+        .expect("会話が在ること");
+    let recent = store
+        .recent_messages(session.id, 10)
+        .await
+        .expect("移行の後も会話の経路で読めること");
+    assert_eq!(
+        recent
+            .iter()
+            .map(|message| message.raw_content.as_str())
+            .collect::<Vec<_>>(),
+        vec!["こんにちは", "「やあ」"]
+    );
+    let page = store
+        .message_page(session.id, None, 10)
+        .await
+        .expect("移行の後も見せる口で読めること");
+    assert_eq!(
+        page.messages
+            .iter()
+            .map(|paged| paged.origin.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            personacore::store::StoredOrigin::Absent,
+            personacore::store::StoredOrigin::Absent
+        ]
+    );
+    store.close().await;
+}

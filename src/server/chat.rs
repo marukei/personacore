@@ -381,7 +381,8 @@ pub(super) async fn chat_completions(
             .map_err(|err| internal(&err, "性格ステータスの軸の本数を数えられませんでした"))?,
         counted_plan::WindowSharing::Separate => 0,
     };
-    let llm = state.llm_for_turn();
+    // **写しと、出どころの材料を、差し替え口の1回の読みで**（ADR-0070 §決定4 / `AppState::upstream_for_turn`）。
+    let (llm, turn_face) = state.upstream_for_turn();
     let planned = counted_plan::plan_turn(
         &counted_plan::Turn {
             generation: &generation,
@@ -431,6 +432,22 @@ pub(super) async fn chat_completions(
         request: upstream,
         seal: sealed,
     } = planned;
+    // **返答の出どころ**（ADR-0070 / 作業単位 A-28 = marukei/personacore#98）。**`sent` は実際に送った値**
+    // （§決定2。プロファイルに書いた値を写さない）: 温度・思考の量・返答の上限・終わりのトークンの調整は
+    // **送る要求そのもの**（`upstream`）から、罰は要求に載らないので、**この要求を送る写しの設定**
+    // （`turn_face` —— `llm` と同じ1回の読みで得た `SentSamplers`）から読む。**答えた名前は、世代が写しと同じと確かめられたときだけ**
+    // （§決定4 —— 先に読んだ世代が、写しの差し替えより前のものなら `null`）。
+    // 差し替え口を持たない起動（モックの注入）は、出どころを残さない（`null`）。
+    let origin = turn_face
+        .map(|face| {
+            super::reply_origin::ReplyOrigin::for_turn(
+                &face,
+                generation.name_for(face.origin()),
+                &upstream,
+            )
+            .into_turn_origin()
+        })
+        .unwrap_or_default();
     // **封を数えた世代と記憶を添える**（応答の後の答え合わせで掛け金を掛けるため / `super::seal::Sealed`）。
     // **書く直前にいまの世代を読み直す口も渡す**（遅れて終わった古い世代のターンが、いまの世代の記憶を消さないように）。
     let sealed = seal::Sealed::new(
@@ -488,6 +505,7 @@ pub(super) async fn chat_completions(
                 user_message,
                 stats,
                 state.extraction(&character),
+                origin,
             ),
             // **空の本文の引き直しに使う、同じ写しと同じ要求**（ADR-0059 §決定3 / 作業単位 A-18b）。
             // 途中で上流が切り替わっても、引き直しは1回目と同じ上流へ送る。
@@ -543,6 +561,7 @@ pub(super) async fn chat_completions(
         user_message,
         stats,
         state.extraction(&character),
+        origin,
     )
     // **採用した回の生の出力を保存し、引き直しの記録は分解の行へ**（捨てた回は保存しない）。
     .persist(&completion.content, retry)

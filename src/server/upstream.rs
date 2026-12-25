@@ -520,6 +520,19 @@ fn file_name(id: &str) -> &str {
     }
 }
 
+/// **パスに見えるときだけファイル名にする**（[`looks_like_a_path`] の規則。純粋関数）。
+///
+/// 返答の出どころ（ADR-0070 §決定2）の `model` と `answered_name` が使う。**規則の写しを作らないためにここに置く**
+/// ——「パスに見える」の判定は、この口が名乗った名前を短くするときと同じ規則にすると ADR が決めている。
+/// **`vendor/model` の形は切らない**（[`looks_like_a_path`] の「守れないもの」も同じく引き継ぐ）。
+pub(super) fn shown_name(id: &str) -> &str {
+    if looks_like_a_path(id) {
+        file_name(id)
+    } else {
+        id
+    }
+}
+
 /// **上流が名乗った名前。** `None` は「名乗っていない／名指しできない」（作業単位 B-45）。
 ///
 /// # なぜ要るのか

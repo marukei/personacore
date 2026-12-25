@@ -33,6 +33,7 @@ use tokio::task::JoinHandle;
 
 use super::config::BodyFace;
 use super::extract::SubContext;
+use super::reply_origin::{FaceOrigin, LaunchOrigin, TurnFace};
 use super::upstream::{
     CheckOutcome, UpstreamCheck, UpstreamFacts, UpstreamObservation, UpstreamProbe,
     name_that_answered,
@@ -1177,7 +1178,7 @@ impl SharedUpstream {
     /// **その面の世代**（[`FaceGeneration`] / 作業単位 B-60b）。版と答えた名前を**同じ錠の中で**読む。
     ///
     /// **⚠ 写し（`FaceClient::current`）より先に読むこと**（[`refresh_once`] が版を先に読むのと同じ理由）。
-    /// 差し替え（[`install_face`]）は「クライアント → 版」の順に書くので、
+    /// 差し替え（[`install_face`]）は版とクライアントを観測の同じ錠の中で書くので（作業単位 A-28 から）、
     /// 「世代 → 写し」の順に読めば、**新しい写しの答えを古い世代の名で覚える**ことはあっても
     /// （その記憶は次のターンには古くて使われない）、**古い写しの答えを新しい世代の名で覚える**ことは無い。
     /// **逆に読むと、前の上流が「数えられない」と言っただけで、新しい上流をその世代の間ずっと数えなくなる。**
@@ -1232,10 +1233,24 @@ impl SharedUpstream {
     ///
     /// **宛先と綴りが変わる**ので [`UpstreamFacts::refresh`]（宛先と綴りを写す）は使えない。
     /// **版を進める**ので、差し替えより前に始まった照会の答えは書かれない。
-    fn replace_face(&self, face: ModelFace, observation: UpstreamObservation) {
+    ///
+    /// # `install` は同じ錠の中で、新しい版を受けて走る（ADR-0070 §決定4 / 作業単位 A-28）
+    ///
+    /// **差し替え口（クライアントと出どころの材料）を、観測と版を書くのと同じ write 錠の中で入れ替える**
+    /// （[`install_face`] が渡す）。世代（[`Self::generation`]）と差し替え口の読みは、どちらの順に挟まっても
+    /// 「前の版と前のクライアント」か「新しい版と新しいクライアント」のどちらかしか見ない。
+    /// **錠の順は「観測 → 差し替え口」の一方向だけ**（差し替え口の錠を持ったまま観測の錠を取る場所は無い）。
+    fn replace_face(
+        &self,
+        face: ModelFace,
+        observation: UpstreamObservation,
+        install: impl FnOnce(u64),
+    ) {
         let mut held = self.0.write().unwrap_or_else(PoisonError::into_inner);
         held.facts.replace(face, observation);
-        held.epochs[epoch_slot(face)] = held.epochs[epoch_slot(face)].wrapping_add(1);
+        let epoch = held.epochs[epoch_slot(face)].wrapping_add(1);
+        held.epochs[epoch_slot(face)] = epoch;
+        install(epoch);
     }
 
     /// **テスト専用。** 引き直しがその面を差し替えたのと同じ効果を外から起こす
@@ -1318,6 +1333,16 @@ impl FaceGeneration {
                 (Some(mine), Some(theirs)) => mine == theirs,
                 (None, _) | (_, None) => true,
             }
+    }
+
+    /// **その写しの上流が名乗った名前**（ADR-0070 §決定4 / 作業単位 A-28）。
+    ///
+    /// **世代の版と、写しと一緒に入れた版（[`FaceOrigin::epoch`]）が同じときだけ返す。** 違えば、世代を読んだ後に
+    /// 差し替えが挟まった（名前は前の上流のもの）か、その逆なので `None`。版が同じでも、まだ聞いていなければ `None`。
+    pub(in crate::server) fn name_for(&self, origin: &FaceOrigin) -> Option<&str> {
+        (self.epoch == origin.epoch())
+            .then_some(self.answered_name.as_deref())
+            .flatten()
     }
 
     /// **テスト専用。** 値を直に作る（`server::seal` の単体テストが世代を区別するため）。
@@ -1993,8 +2018,20 @@ async fn refresh_sub_once(
 /// **具象型（`LmStudioClient`）の綴りは、このファイルと `server::mod`（構築点）にしか現れない**
 /// ——どちらも `llm::upstream_leaks` の台帳に既に載っている場所である。
 /// **トレイトの側は1バイトも変えていない**（実装を1つ足しただけ）。
+///
+/// # 出どころの材料も同じ錠の中に置く（ADR-0070 §決定4 / 作業単位 A-28 = marukei/personacore#98）
+///
+/// **クライアントと [`FaceOrigin`]（プロファイルの名前・起こした面の記述・版）は、1つの値として入れ替わる。**
+/// 本文は [`Self::pinned_turn`] の1回の読みで両方を受け取るので、「送った相手」と「残す名前」が食い違わない。
 #[derive(Clone, Debug)]
-pub(in crate::server) struct FaceClient(Arc<RwLock<Arc<LmStudioClient>>>);
+pub(in crate::server) struct FaceClient(Arc<RwLock<FaceSlot>>);
+
+/// **差し替え口の中身**（クライアントと、出どころの材料 / [`FaceClient`] の doc）。
+#[derive(Debug)]
+struct FaceSlot {
+    client: Arc<LmStudioClient>,
+    origin: Arc<FaceOrigin>,
+}
 
 impl FaceClient {
     /// 起動時のクライアントで作る。
@@ -2004,8 +2041,14 @@ impl FaceClient {
     /// 「本文は差し替わったのに、引き直しは前の口を握っている」配線が書ける
     /// （[`SharedBudget::chosen`] を private にしたのと同じ理屈）。
     /// **⚠ `FaceClients::new` を2度呼ぶ形は今も書ける**（`PendingRefresh::new` を2度呼ぶ形と同じ）。
+    ///
+    /// **出どころの材料は空で始める**（版 0 = [`SharedUpstream::new`] の版。名前も起こした面の記述も無い）。
+    /// 起動の記述は [`FaceClients::describe_launch`]、名前は [`FaceClients::name_profile`] が入れる。
     fn new(client: Arc<LmStudioClient>) -> Self {
-        Self(Arc::new(RwLock::new(client)))
+        Self(Arc::new(RwLock::new(FaceSlot {
+            client,
+            origin: Arc::new(FaceOrigin::default()),
+        })))
     }
 
     /// **いまのクライアント。** 往復の入口で1回だけ読むこと。
@@ -2013,7 +2056,37 @@ impl FaceClient {
     /// 毒された錠でも中身は読む（`PoisonError::into_inner`）。
     /// **ここで panic すると、本文も抽出も全滅する。**
     pub(in crate::server) fn current(&self) -> Arc<LmStudioClient> {
-        Arc::clone(&self.0.read().unwrap_or_else(PoisonError::into_inner))
+        Arc::clone(&self.0.read().unwrap_or_else(PoisonError::into_inner).client)
+    }
+
+    /// **本文の1ターンの写しと、その出どころの材料を、同じ錠の1回の読みで**（ADR-0070 §決定4）。
+    ///
+    /// 返す写しは [`LlmClient::pinned`] と同じもの（封と送信と空の本文の引き直しに使う）。
+    /// 材料は、その写しを入れたときに一緒に入れたもの —— 依頼するモデルの綴りと送るサンプラも同じ写しから読む。
+    pub(in crate::server) fn pinned_turn(&self) -> (Arc<dyn LlmClient>, TurnFace) {
+        let (client, origin) = {
+            let slot = self.0.read().unwrap_or_else(PoisonError::into_inner);
+            (Arc::clone(&slot.client), Arc::clone(&slot.origin))
+        };
+        let turn = TurnFace::new(
+            origin,
+            client.config().model().as_str().to_owned(),
+            client.config().sampling().sent_samplers(),
+        );
+        let client: Arc<dyn LlmClient> = client;
+        (client, turn)
+    }
+
+    /// **いまの出どころの材料**（テスト専用）。
+    #[cfg(test)]
+    fn origin(&self) -> Arc<FaceOrigin> {
+        Arc::clone(&self.0.read().unwrap_or_else(PoisonError::into_inner).origin)
+    }
+
+    /// **材料だけを書き換える**（クライアントは触らない）。錠の中で今の材料から作る。
+    fn rewrite_origin(&self, rewrite: impl FnOnce(&FaceOrigin) -> FaceOrigin) {
+        let mut slot = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        slot.origin = Arc::new(rewrite(&slot.origin));
     }
 
     /// 実際に叩く宛先（**正規化済み** —— `…/v1/chat/completions` まで）。
@@ -2042,8 +2115,10 @@ impl FaceClient {
     }
 
     /// **いまのクライアントを、差し替え先の候補として持つ**（その面を変えないとき）。
+    ///
+    /// **出どころの材料は持ち越さない**（差し替えに入れる前に [`Candidate::describing`] で付ける）。
     pub(in crate::server) fn as_candidate(&self) -> Candidate {
-        Candidate(self.current())
+        Candidate::bare(self.current())
     }
 
     /// **宛先とモデルを差し替えた、新しいクライアントの候補**（作業単位 F-4b-2）。
@@ -2066,7 +2141,7 @@ impl FaceClient {
         let config = super::config::retarget_llm(self.current().config(), base_url, model, face)
             .map_err(ClientBuildError::Config)?;
         let client = LmStudioClient::new(config).map_err(ClientBuildError::Client)?;
-        Ok(Candidate(Arc::new(client)))
+        Ok(Candidate::bare(Arc::new(client)))
     }
 
     /// **同じ差し替え口か**（中身ではなく、口そのもの）。テスト専用。
@@ -2076,8 +2151,18 @@ impl FaceClient {
     }
 
     /// **差し替える。** 次の往復から効く。
-    fn replace(&self, candidate: Candidate) {
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = candidate.0;
+    ///
+    /// **出どころの材料も一緒に入れ替える**（`epoch` は観測の新しい版 / [`install_face`]）。
+    fn replace(&self, candidate: Candidate, epoch: u64) {
+        let Candidate {
+            client,
+            profile,
+            launch,
+        } = candidate;
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = FaceSlot {
+            client,
+            origin: Arc::new(FaceOrigin::new(epoch, profile, launch)),
+        };
     }
 }
 
@@ -2141,42 +2226,68 @@ impl LlmClient for FaceClient {
 ///
 /// **差し替えは、全部の候補を組み終えてから何かに触る**（`super::switch`）——
 /// 宛先の綴りが不正なら、子を1つも止めずに断れる。
+///
+/// **出どころの材料（プロファイルの名前・起こした面の記述）も持つ**（ADR-0070 §決定4）——
+/// 差し替えるときにクライアントと一緒に入る。付けるのは [`Self::describing`]（`super::switch::prepare`）。
 #[derive(Debug)]
-pub(in crate::server) struct Candidate(Arc<LmStudioClient>);
+pub(in crate::server) struct Candidate {
+    client: Arc<LmStudioClient>,
+    profile: Option<Arc<str>>,
+    launch: Option<LaunchOrigin>,
+}
 
 impl Candidate {
+    /// 材料の無い候補。
+    const fn bare(client: Arc<LmStudioClient>) -> Self {
+        Self {
+            client,
+            profile: None,
+            launch: None,
+        }
+    }
+
+    /// **出どころの材料を付けた候補**（ADR-0070 §決定4）。`launch` はその面を担う子の記述（外の上流なら `None`）。
+    #[must_use]
+    pub(in crate::server) fn describing(self, profile: &str, launch: Option<LaunchOrigin>) -> Self {
+        Self {
+            profile: Some(Arc::from(profile)),
+            launch,
+            ..self
+        }
+    }
+
     /// 実際に叩く宛先（**正規化済み**。[`FaceClient::endpoint`] と同じ形で比べられる）。
     pub(in crate::server) fn endpoint(&self) -> &str {
-        self.0.config().endpoint()
+        self.client.config().endpoint()
     }
 
     /// 依頼するモデルの綴り。
     pub(in crate::server) fn model(&self) -> &str {
-        self.0.config().model().as_str()
+        self.client.config().model().as_str()
     }
 
     /// **この候補が付ける鍵**（ADR-0056 §決定2）。無ければ `None`。
     pub(in crate::server) fn api_key(&self) -> Option<&ApiKey> {
-        self.0.config().api_key()
+        self.client.config().api_key()
     }
 
     /// **この候補の承認**（鍵を平文の `http://` で外へ送る / ADR-0056 §決定5）。
     pub(in crate::server) fn key_over_plain_http_allowed(&self) -> bool {
-        self.0.config().key_over_plain_http_allowed()
+        self.client.config().key_over_plain_http_allowed()
     }
 
     /// **この候補が送るサンプラの、面に書いた値**（ADR-0058 / 作業単位 A-16）。
     pub(in crate::server) fn sampling(&self) -> Sampling {
-        self.0.config().sampling()
+        self.client.config().sampling()
     }
 
     /// **モデルだけを差し替えた複製**（接続プールを共有する / `LmStudioClient::with_model`）。
     ///
     /// **`sub` を書いていないプロファイルの抽出の面**が使う（ADR-0039 §決定1。
-    /// 起動時の `App::bind` と同じ形）。
+    /// 起動時の `App::bind` と同じ形）。**材料は持ち越さない**（面ごとに [`Self::describing`] で付ける）。
     pub(in crate::server) fn with_model(&self, model: &str) -> Result<Self, ClientBuildError> {
         let model = ModelId::parse(model).map_err(ClientBuildError::Model)?;
-        Ok(Self(Arc::new(self.0.with_model(model))))
+        Ok(Self::bare(Arc::new(self.client.with_model(model))))
     }
 }
 
@@ -2232,6 +2343,27 @@ impl FaceClients {
             ModelFace::Main => &self.main,
             ModelFace::Sub => &self.sub,
         }
+    }
+
+    /// **その面の出どころの材料に、プロファイルの名前を入れる**（ADR-0070 §決定4）。
+    /// **クライアントも版も起こした面の記述も変えない。**
+    ///
+    /// | 呼ぶ人 | いつ |
+    /// |---|---|
+    /// | `App::serve` | 要求を受け始める前に、起動時に選んだ名前（環境変数の既定で起きたなら `None`） |
+    /// | `super::switch::execute` | **触らない面**（宛先・綴り・担う子が同じ）—— 送る相手は同じで、選ばれている名前だけが変わる |
+    pub(in crate::server) fn name_profile(&self, face: ModelFace, profile: Option<&str>) {
+        self.face(face)
+            .rewrite_origin(|origin| origin.renamed(profile));
+    }
+
+    /// **起動時に起こした面の記述を入れる**（ADR-0070 §決定2・3 / `App::bind_with`）。
+    ///
+    /// **待ち受けの直後に計画の面を起こす起動だけが呼ぶ**——頼まれるまで起こさない起動（ADR-0055）の面は、
+    /// 頼まれて起こしたときに差し替え（[`install_face`]）が入れる。
+    pub(in crate::server) fn describe_launch(&self, face: ModelFace, launch: LaunchOrigin) {
+        self.face(face)
+            .rewrite_origin(|origin| origin.launched(Some(launch)));
     }
 }
 
@@ -2384,11 +2516,15 @@ pub(in crate::server) async fn probe_face_while_loading(
 /// **その面を新しいクライアントへ差し替え、「まだ何も聞いていない」に戻す**
 /// （作業単位 F-4b-2 / ADR-0042 §決定4「古い事実を残さない」）。
 ///
-/// # 順序（**クライアント → 観測と版**）
+/// # 順序（**観測と版とクライアントを、1つの錠の中で**）
 ///
-/// **先にクライアントを入れ替え、後で版を進める**（[`SharedUpstream::replace_face`]）。
-/// 引き直しは「版を読む → クライアントを読む」の順なので（[`refresh_once`]）、
-/// **この順なら、前の上流へ聞いた答えが新しい版で書かれる窓が無い。**
+/// **作業単位 A-28（ADR-0070 §決定4）までは「先にクライアントを入れ替え、後で版を進める」だった。**
+/// いまは観測の write 錠の中で、版を進めてからクライアント（と出どころの材料）を入れ替える
+/// （[`SharedUpstream::replace_face`] の `install`）。**「版を読む → 差し替え口を読む」側**
+/// （[`refresh_once`] / 本文の [`SharedUpstream::generation`] → [`FaceClient::pinned_turn`]）が見るのは、
+/// 「前の版と、前か新しい差し替え口」か「新しい版と新しい差し替え口」だけになる ——
+/// **新しい版と前の差し替え口の組は見えない。** 前の版で読んだ側は、引き直しなら書かずに捨て
+/// （[`SharedUpstream::store_face_since`]）、本文なら版が合わないので名乗った名前を `null` にする（ADR-0070 §決定4）。
 ///
 /// # 何を戻すか
 ///
@@ -2402,19 +2538,26 @@ pub(in crate::server) async fn probe_face_while_loading(
 /// `server::App::bind_launching`）。**測り直しは呼び出し側**（外の上流はその場で1回、
 /// 起こした面は載ったとき）。**明示の面は測り直しても採らない**（[`adopt_face_probe`]）。
 ///
-/// # ⚠ 守れないもの —— 2つの順序に見張り番が無い（レビュー1周目 / 作業単位 F-4b-2）
+/// # ⚠ 守れないもの —— 読む側（[`refresh_once`]）の順序に見張り番が無い（レビュー1周目 / 作業単位 F-4b-2。A-28 で書く側を外した）
+///
+/// **書く側（この関数）の順序は、もう守れないものではない。** 作業単位 A-28 で、版を進めることと
+/// クライアントの入れ替えを観測の write 錠の中に入れた（上の「順序」）。錠の中で2つを入れ替えても、
+/// 読む側は錠を取ってから読むので、その違いを見る手段が無い（等価になる）。
+///
+/// **この表に残っているのは、読む側の1つだけ**（同じ形の読む順 —— 世代を読んでから写しを読む —— が
+/// [`SharedUpstream::generation`] の doc にもあり、そちらも見張り番が無い）:
 ///
 /// | 順序 | 場所 | 入れ替えると |
 /// |---|---|---|
-/// | **クライアントを替えてから版を進める** | この関数 | 引き直しが新しい版と前のクライアントを読み、**前の上流の答えを新しい宛先の名前で書く** |
-/// | **版を読んでからクライアントを読む** | [`refresh_once`] / [`refresh_sub_once`] | 同上 |
+/// | **版を読んでからクライアントを読む** | [`refresh_once`] / [`refresh_sub_once`] | 前の版と新しいクライアントは読める（新しいクライアントの答えを前の版で捨てる）が、逆に読むと新しい版と前のクライアントの組を読み、**前の上流の答えを新しい宛先の名前で書く** |
 ///
-/// **どちらも入れ替える変異は `--lib` 全緑**（レビュアーが実測 / `r03` / `r04`）。
-/// **2つの読み書きの間に `await` が無い**ので、テストがその間に差し替えを挟む手段が原理的に無い
+/// **入れ替える変異は `--lib` 全緑**（レビュアーが実測 / F-4b-2 の `r04`）。
+/// **2つの読みの間に `await` が無い**ので、テストがその間に差し替えを挟む手段が原理的に無い
 /// （挟めるのは「照会の往復の最中」だけで、そこは
 /// `a_requery_that_raced_a_switch_writes_nothing` が見ている）。
 /// **窓は数命令ぶんで、しかも5分に1回の引き直しと差し替えが重なったときだけ開く。**
-/// **守っているのはこの doc と、上の2箇所のコメントだけである。**
+/// **守っているのはこの doc と、[`refresh_once`] / [`refresh_sub_once`] のコメントだけである。**
+/// 本文の返答の出どころ（ADR-0070 §決定4）は名乗った名前をこの観測から読むので、この窓を引き継ぐ。
 ///
 /// **「明示か」の側にはこの窓が無い**（作業単位 A-13a-1）——値と印は同じ錠の中で
 /// 丸ごと書き（[`SharedBudget::install`]）、引き直しの採用は同じ錠の中で印を見て断る
@@ -2440,10 +2583,13 @@ pub(in crate::server) fn install_face(
     let endpoint = candidate.endpoint().to_owned();
     let model = candidate.model().to_owned();
 
-    clients.face(face).replace(candidate);
+    // **クライアントと出どころの材料は、観測と版と同じ錠の中で入れ替える**（[`SharedUpstream::replace_face`] の doc /
+    // ADR-0070 §決定4）。材料の版は観測の新しい版 —— 本文は世代と材料の版が同じときだけ名乗った名前を採る。
+    let slot = clients.face(face);
     upstream.replace_face(
         face,
         UpstreamObservation::unqueried(face, &endpoint, &model),
+        |epoch| slot.replace(candidate, epoch),
     );
 
     match face {
@@ -3873,7 +4019,7 @@ mod tests {
             .complete(&request)
             .await
             .expect("前の上流が答えること");
-        face.replace(Candidate(Arc::new(client_for(&after.uri()))));
+        face.replace(Candidate::bare(Arc::new(client_for(&after.uri()))), 1);
         dynamic
             .complete(&request)
             .await
@@ -3934,7 +4080,7 @@ mod tests {
             "本文ごとの口が転送されていない"
         );
 
-        face.replace(Candidate(Arc::new(client_for(&after.uri()))));
+        face.replace(Candidate::bare(Arc::new(client_for(&after.uri()))), 1);
         assert_eq!(
             dynamic.count_text("ただいま").await.ok(),
             Some(TokenCount::Counted(5)),
@@ -3978,7 +4124,7 @@ mod tests {
         let pinned = dynamic
             .pinned()
             .expect("差し替え口は写しを返すこと（None だと写しが固定されない）");
-        face.replace(Candidate(Arc::new(client_for(&after.uri()))));
+        face.replace(Candidate::bare(Arc::new(client_for(&after.uri()))), 1);
 
         assert_eq!(
             pinned.count_text("ただいま").await.ok(),
@@ -4021,6 +4167,7 @@ mod tests {
         upstream.replace_face(
             ModelFace::Sub,
             UpstreamObservation::unqueried(ModelFace::Sub, SUB_ENDPOINT_FOR_TESTS, SUB_MODEL_ID),
+            |_| {},
         );
         assert_eq!(
             upstream.generation(ModelFace::Main),
@@ -4044,6 +4191,7 @@ mod tests {
                 "http://127.0.0.1:19010/v1/chat/completions",
                 "planted-switched-model",
             ),
+            |_| {},
         );
         assert_eq!(
             upstream.generation(ModelFace::Main),
@@ -4084,7 +4232,7 @@ mod tests {
             "http://127.0.0.1:19009/v1/chat/completions",
             "planted-switched-model",
         );
-        upstream.replace_face(ModelFace::Main, switched.clone());
+        upstream.replace_face(ModelFace::Main, switched.clone(), |_| {});
 
         refresh.await.expect("引き直しが落ちていないこと");
 
@@ -4131,7 +4279,7 @@ mod tests {
             "http://127.0.0.1:19011/v1/chat/completions",
             "planted-switched-sub-model",
         );
-        upstream.replace_face(ModelFace::Sub, switched.clone());
+        upstream.replace_face(ModelFace::Sub, switched.clone(), |_| {});
 
         refresh.await.expect("引き直しが落ちていないこと");
 
@@ -4333,6 +4481,107 @@ mod tests {
             LOADED,
             "本文の予算まで触っている"
         );
+    }
+
+    /// **差し替えは、クライアント・出どころの材料・版を一緒に入れ替える**（ADR-0070 §決定4 / 作業単位 A-28）。
+    ///
+    /// * 差し替えた面の材料は、候補に付けた名前と起こした面の記述、版は観測の新しい版。反対の面は触らない。
+    /// * **差し替えの前に読んだ世代の名乗った名前は、差し替え後の写しには付かない**（`name_for` が `None`）。
+    ///   差し替えの後に読んだ世代の名前は付く。前の写しには前の世代の名前が付く（対照）。
+    #[test]
+    fn a_switch_installs_the_origin_with_the_client_and_the_epoch() {
+        let upstream = SharedUpstream::new(upstream_facts());
+        let budget = SharedBudget::new(budget_of(LOADED));
+        let sub_context =
+            SharedSubContext::new(SubContext::new(SUB_LOADED).expect("使える窓であること"));
+        let clients = FaceClients::new(
+            Arc::new(client_for(MAIN_ENDPOINT_FOR_TESTS)),
+            Arc::new(sub_client_for(SUB_ENDPOINT_FOR_TESTS)),
+        );
+        for face in ModelFace::ALL {
+            clients.name_profile(face, Some("first"));
+        }
+        upstream.refresh_for_tests(
+            ModelFace::Main,
+            None,
+            None,
+            None,
+            Some("before.gguf".to_owned()),
+        );
+        let before = upstream.generation(ModelFace::Main);
+        let (_, old_turn) = clients.face(ModelFace::Main).pinned_turn();
+        assert_eq!(
+            before.name_for(old_turn.origin()),
+            Some("before.gguf"),
+            "前提: 同じ版の写しには名乗った名前が付く"
+        );
+
+        let launch = LaunchOrigin::for_tests("next.gguf", &["--lora", "a.gguf"]);
+        let next = face_of(client_for("http://127.0.0.1:19013"))
+            .as_candidate()
+            .with_model("planted-origin-model")
+            .expect("正当な綴り")
+            .describing("second", Some(launch.clone()));
+        install_face(
+            &clients,
+            ModelFace::Main,
+            next,
+            &budget,
+            &sub_context,
+            &upstream,
+            None,
+            super::super::config::ProfileContext::default(),
+        );
+
+        let after = upstream.generation(ModelFace::Main);
+        let (_, new_turn) = clients.face(ModelFace::Main).pinned_turn();
+        let installed = clients.face(ModelFace::Main).origin();
+        assert_eq!(
+            *installed,
+            FaceOrigin::new(
+                old_turn.origin().epoch() + 1,
+                Some(Arc::from("second")),
+                Some(launch)
+            ),
+            "差し替えた面の材料が、候補の名前・記述と新しい版になっていない"
+        );
+        assert_eq!(
+            new_turn.origin(),
+            &*installed,
+            "写しと材料が同じ1回の読みから来ていない"
+        );
+        assert_eq!(
+            clients.face(ModelFace::Main).model(),
+            "planted-origin-model",
+            "前提: クライアントも入れ替わった"
+        );
+        let sub = clients.face(ModelFace::Sub).origin();
+        assert_eq!(
+            (sub.epoch(), sub.profile()),
+            (0, Some("first")),
+            "反対の面の材料まで触っている"
+        );
+
+        assert_eq!(
+            before.name_for(new_turn.origin()),
+            None,
+            "差し替えの前に読んだ世代の名前を、差し替え後の写しに付けた"
+        );
+        upstream.refresh_for_tests(
+            ModelFace::Main,
+            None,
+            None,
+            None,
+            Some("after.gguf".to_owned()),
+        );
+        let refreshed = upstream.generation(ModelFace::Main);
+        assert_eq!(refreshed.name_for(new_turn.origin()), Some("after.gguf"));
+        assert_eq!(
+            refreshed.name_for(old_turn.origin()),
+            None,
+            "差し替えの後の世代の名前を、前の写しに付けた"
+        );
+        assert_eq!(after.name_for(new_turn.origin()), None, "まだ聞いていない");
     }
 
     /// **観測を書いた後に差し替えが入っても、予算は前の上流の窓に戻らない**

@@ -61,6 +61,7 @@ mod port_search;
 mod profile_editor;
 mod relay;
 mod remembered;
+mod reply_origin;
 mod seal;
 mod switch;
 mod telemetry;
@@ -324,6 +325,11 @@ impl ServerError {
 pub(crate) struct AppState {
     store: Store,
     llm: Arc<dyn LlmClient>,
+    /// **本文の面の差し替え口**（[`Self::llm`] と同じ口の複製 / ADR-0070 §決定4 / 作業単位 A-28）。
+    ///
+    /// **出どころの材料をクライアントと同じ1回の読みで受け取るために持つ**（[`Self::upstream_for_turn`]）。
+    /// **`None` はモックを注入する入口だけ**（差し替え口が無い起動。返答の出どころは `NULL` になる）。
+    body_face: Option<context::FaceClient>,
     budget: context::SharedBudget,
     /// **記憶抽出の仕掛け**（ADR-0021 §6〜10 / `extract` モジュール）。
     ///
@@ -457,6 +463,25 @@ impl AppState {
     /// **⚠ 先に [`Self::main_generation`] を読むこと**（`context::SharedUpstream::generation` の doc）。
     pub(crate) fn llm_for_turn(&self) -> Arc<dyn LlmClient> {
         self.llm.pinned().unwrap_or_else(|| Arc::clone(&self.llm))
+    }
+
+    /// **[`Self::llm_for_turn`] と同じ写しと、その出どころの材料を、差し替え口の1回の読みで**
+    /// （ADR-0070 §決定4 / 作業単位 A-28 = marukei/personacore#98）。**本文の経路はこちらを使う**（`chat`）。
+    ///
+    /// **材料はクライアントと同じ錠・同じ値から来る**ので、写しを取った後に差し替わっても、残す名前は送った相手のもの。
+    /// 差し替え口を持たない起動（モックの注入）は、[`Self::llm_for_turn`] の写しと `None`。
+    ///
+    /// **⚠ 先に [`Self::main_generation`] を読むこと**（[`Self::llm_for_turn`] と同じ）。
+    pub(in crate::server) fn upstream_for_turn(
+        &self,
+    ) -> (Arc<dyn LlmClient>, Option<reply_origin::TurnFace>) {
+        match &self.body_face {
+            Some(face) => {
+                let (llm, turn) = face.pinned_turn();
+                (llm, Some(turn))
+            }
+            None => (self.llm_for_turn(), None),
+        }
     }
 
     /// **本文の面の世代**の現在値（ADR-0052 §推奨4 / `context::FaceGeneration`）。
@@ -1660,13 +1685,27 @@ impl App {
                     collision,
                 )));
             }
-            launch::Supervisor::start(
+            let started = launch::Supervisor::start(
                 &launching.plan,
                 &upstream_log_dir(config.database_path()),
                 &launch_states,
             )
             .await
-            .map_err(ServerError::Launch)?
+            .map_err(ServerError::Launch)?;
+            // **起こした面の記述を、その面の出どころの材料へ**（ADR-0070 §決定2・3 / 作業単位 A-28）。
+            // **起こした後に入れる**（起こせなかった起動は `?` で抜けるので、材料は誰にも読まれない）。
+            // **頼まれるまで起こさない起動（上の枝）では入れない** —— 起こしたときに差し替えが入れる。
+            if let Some(clients) = &launching.clients {
+                for face in crate::measured::ModelFace::ALL {
+                    if let Some(carrier) = launching.plan.carrier(face) {
+                        clients.describe_launch(
+                            face,
+                            reply_origin::LaunchOrigin::of(carrier.launch()),
+                        );
+                    }
+                }
+            }
+            started
         };
 
         // --- ここまで ---
@@ -2121,6 +2160,15 @@ impl App {
         //
         // **差し替え（作業単位 F-4b-2）も同じ番人と器を使う**（`launch::Armed`）。
         let mut supervisor = self.supervisor;
+        // **起動時に選んだ名前を、両方の面の出どころの材料へ**（ADR-0070 §決定4 / 作業単位 A-28）。
+        // **要求を受け始める前に入れる**——以後は差し替えが、クライアントと一緒に入れ替える。
+        // **本文の差し替え口は `AppState` にも渡す**（`llm` と同じ口の複製 / `AppState::upstream_for_turn`）。
+        let body_face = self.face_clients.as_ref().map(|clients| {
+            for face in measured::ModelFace::ALL {
+                clients.name_profile(face, self.selected_profile.as_deref());
+            }
+            clients.face(measured::ModelFace::Main).clone()
+        });
         if let Some(clients) = self.face_clients.clone() {
             supervisor.arm(
                 clients,
@@ -2164,6 +2212,7 @@ impl App {
         let state = AppState {
             store: self.store,
             llm: self.llm,
+            body_face,
             budget,
             extraction: self.extraction,
             ui: self.ui,
