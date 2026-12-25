@@ -710,25 +710,33 @@ async fn an_unknown_spelling_in_the_table_does_not_stop_the_page() {
 }
 
 /// **成功のログに返答の本文を載せない**（載せるのは番号と種類）。
+///
+/// **キャラクターの名前は、このファイルのほかのテストが使わないものにする。** ログは同じバイナリの全部のテストが
+/// 共有し、番号は DB ごとに 1 から始まるので、番号だけで探すと、並んで走る別のテストの行を拾う（CI で実際に落ちた）。
 #[tokio::test]
 async fn the_success_log_does_not_carry_the_reply() {
+    const ONLY_HERE: &str = "kagari";
     let log = install_global_log("personacore=info");
     let harness = Harness::start().await;
-    harness.create_character("aoi", "葵").await;
-    let session = harness.new_session("aoi").await;
+    harness.create_character(ONLY_HERE, "篝").await;
+    let session = harness.new_session(ONLY_HERE).await;
     let secret = "「zz_ないしょの返答_zz」";
     let (_, reply) = harness.turn(session, "こんにちは", secret).await;
 
     let mark = log.mark();
     let (status, _) = harness
-        .mark("aoi", session.get(), reply, "confused_identity", true)
+        .mark(ONLY_HERE, session.get(), reply, "confused_identity", true)
         .await;
     assert_eq!(status, StatusCode::OK);
     let output = log.contents_since(mark);
     let line = output
         .lines()
-        .find(|line| line.contains(&format!("message_id={reply}")) && line.contains("INFO"))
-        .unwrap_or_else(|| panic!("成功の info が message_id を持つこと: {output}"));
+        .find(|line| {
+            line.contains("INFO")
+                && line.contains(&format!("character={ONLY_HERE} "))
+                && line.contains(&format!("message_id={reply} "))
+        })
+        .unwrap_or_else(|| panic!("成功の info がキャラクターと message_id を持つこと: {output}"));
     assert!(
         line.contains("confused_identity"),
         "種類を載せること: {line}"
