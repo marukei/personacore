@@ -983,6 +983,61 @@ export interface MessageView {
   raw_content: string;
   /** RFC 3339。 */
   created_at: string;
+  /**
+   * **返答を何で作ったか**（ADR-0070 / 作業単位 A-28 = marukei/personacore#98 / API `1.14`）。
+   * **利用者の発言・この欄より前の返答・読めない値は `null`。** 画面はまだ読まない。
+   */
+  origin: ReplyOrigin | null;
+}
+
+/**
+ * **返答の出どころ**（`src/server/reply_origin.rs` の `ReplyOrigin` の写し / ADR-0070 §決定2）。
+ *
+ * **プロファイルの宛先と鍵の欄は載らない。** ファイルはファイル名だけ（それでも残りうる形は ADR-0070 §結果）。
+ */
+export interface ReplyOrigin {
+  /** この形の版（いまは 1）。 */
+  version: number;
+  /** personacore の版（`--version` が言うもの）。 */
+  personacore: string;
+  /** 選ばれていたプロファイルの名前。選んでいなければ `null`。 */
+  profile: string | null;
+  /** 依頼したモデルの綴り。パスに見えるときはファイル名だけ（`vendor/model` の形は切らない）。 */
+  model: string;
+  /** 上流が名乗った名前。パスに見えるときはファイル名だけ。分からないときと、その綴りが 512 バイトを超えるときは `null`。 */
+  answered_name: string | null;
+  /** personacore が起こした面なら gguf のファイル名。 */
+  gguf: string | null;
+  /** 起こした面の `args` のうち、重みや内部の値を変える引数だけ。 */
+  adapters: ReplyOriginAdapter[];
+  /** その回に実際に送った値（プロファイルに書いた値ではない）。 */
+  sent: ReplyOriginSent;
+}
+
+/** 拾った引数1つ（`ReplyOriginAdapter` の写し / ADR-0070 §決定3）。 */
+export interface ReplyOriginAdapter {
+  /** `--lora` / `--lora-scaled` / `--control-vector` / `--control-vector-scaled` / `--control-vector-layer-range`。 */
+  arg: string;
+  /** ファイルはファイル名だけ、強さの数はそのまま。値の無い引数は空。 */
+  values: string[];
+}
+
+/** その回に送った値（`ReplyOriginSent` の写し）。 */
+export interface ReplyOriginSent {
+  temperature: number | null;
+  repeat_penalty: number;
+  presence_penalty: number;
+  /** `"none"` / `"low"`。 */
+  reasoning_effort: string;
+  max_tokens: number | null;
+  /** 送らなかった回は `null`。 */
+  end_token_bias: ReplyOriginEndTokenBias | null;
+}
+
+/** 送った終わりのトークンの調整（`ReplyOriginEndTokenBias` の写し）。 */
+export interface ReplyOriginEndTokenBias {
+  token: number;
+  bias: number;
 }
 
 /**

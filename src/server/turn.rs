@@ -41,6 +41,7 @@
 
 use super::empty_retry::EmptyRetry;
 use super::extract::Extraction;
+use super::reply_origin::TurnOrigin;
 use crate::domain::{
     NewMessage, Role, SessionId, StatAlloc, fold_runaway_repetition, strip_leaked_thinking,
 };
@@ -174,6 +175,22 @@ fn turn_messages<'a>(
 /// * 形は `["ユーモア"]` / `[]`（`Debug`）。軸名は中間に空白を含みうる
 ///   （`StatAxis` は中間の空白を保つ）ので、区切りを空白やカンマに任せると
 ///   **集計側で軸の境界が決まらない。** `Debug` なら引用符で囲まれる。
+///
+/// # 返答の出どころの2欄（ADR-0070 §決定6 / 作業単位 A-28）
+///
+/// | 欄 | 中身 | 無い回 |
+/// |---|---|---|
+/// | `upstream_profile` | 送った相手のプロファイルの名前（`Some("…")`、`Debug`） | `None`（選んでいない起動・差し替え口を持たない起動） |
+/// | `upstream_adapters` | 起こした面の `args` から拾った引数の数（`TurnOrigin::adapters`） | `0`（起こしていない面・拾うものが無い） |
+///
+/// * **無い回も欄を出す**（出さないと、会話をプロファイルや LoRA の有無で分けたときの分母が作れない）。
+/// * 名前を `Debug` で載せるのは、利用者が JSON のキーに書く自由な綴りで、改行や空白を含みうるため。
+///   `Debug` は改行を `\n` に逃がすので、**分解の行は1行のまま**（見張り番は
+///   `tests::a_profile_name_with_a_newline_keeps_the_outcome_on_one_line`）。
+/// * 引数の値（ファイル名）は載せない。どのファイルかは、その往復の返答の行の `origin` に残る。
+// **欄の出どころを1つずつ受ける**（束ねる型を作ると、呼び手が1つ＋テストしか無いのに型が1つ増える）。
+// 8 個目は返答の出どころ（作業単位 A-28）。
+#[allow(clippy::too_many_arguments)]
 fn log_outcome(
     outcome: ParseOutcome,
     emphasis_pairs_stripped: usize,
@@ -182,6 +199,7 @@ fn log_outcome(
     leaks: &AxisLeaks<'_>,
     session_id: SessionId,
     retry: EmptyRetry,
+    origin: &TurnOrigin,
 ) {
     // **`%`（Display）で載せる。** `&str` をそのまま渡すと `outcome="structured"` と
     // 引用符付きになり、集計キーとして扱うたびに剥がすことになる。
@@ -226,6 +244,10 @@ fn log_outcome(
         discarded_reply_unclosed = retry.discarded_unclosed(),
         discarded_completion_tokens = ?retry.discarded_completion_tokens(),
         upstream_finish_missing = retry.finish_missing(),
+        // **送った相手のプロファイルの名前と、起こした面の `args` から拾った引数の数**（ADR-0070 §決定6 / 作業単位 A-28）。
+        // **無い回も出す**（`None` / `0`。出さないと分母が作れない）。名前は `Debug`（選んでいない起動は `None`）。
+        upstream_profile = ?origin.profile(),
+        upstream_adapters = origin.adapters(),
         session_id = session_id.get(),
         "応答を分解しました"
     );
@@ -254,6 +276,11 @@ pub(super) struct TurnSink {
     /// **`Option` にしない。** 経路ごとに渡し忘れられる形にすると、
     /// 「中継だけ抽出が走らない」が**コンパイルの通る書き間違い**になる。
     extraction: Extraction,
+    /// **返答の出どころ**（ADR-0070 / 作業単位 A-28 = marukei/personacore#98 / `super::reply_origin`）。
+    ///
+    /// **送る相手を決めた時点で組んだもの**（`chat`）。保存するときに上流を読み直さない（§決定4）。
+    /// 組めなかった回は中身が空で、返答の行の `origin` は `NULL`（往復は保存する / §決定5）。
+    origin: TurnOrigin,
 }
 
 impl TurnSink {
@@ -264,6 +291,7 @@ impl TurnSink {
         user_message: &str,
         stats: Vec<StatAlloc>,
         extraction: Extraction,
+        origin: TurnOrigin,
     ) -> Self {
         Self {
             store,
@@ -271,6 +299,7 @@ impl TurnSink {
             user_message: user_message.to_owned(),
             stats,
             extraction,
+            origin,
         }
     }
 
@@ -314,6 +343,7 @@ impl TurnSink {
             &turn.leaks,
             self.session_id,
             retry,
+            &self.origin,
         );
 
         // **1トランザクションで往復を書く**（11b-1）。ここに `await` する外部通信は無い。
@@ -322,9 +352,15 @@ impl TurnSink {
         // 同時に書いたときに往復の間へ別のリクエストが割り込む
         // （`tests/server_chat.rs::concurrent_turns_on_the_same_session_are_written_indivisibly`
         // が 6/6 で赤にした変異）。
+        // **返答の行にだけ出どころを書く**（利用者の行は `NULL` / ADR-0070 §決定1）。
         match self
             .store
-            .append_turn(self.session_id, &turn.user, &turn.reply)
+            .append_turn_with_origin(
+                self.session_id,
+                &turn.user,
+                &turn.reply,
+                self.origin.stored(),
+            )
             .await
         {
             // **保存に成功した直後にだけ、記憶抽出を走らせる**（ADR-0021 §6）。
@@ -686,6 +722,7 @@ mod tests {
                 &no_leaks(),
                 session(),
                 EmptyRetry::default(),
+                &TurnOrigin::default(),
             );
         });
 
@@ -697,6 +734,62 @@ mod tests {
             "成功率の分子になる値を載せること: {line:?}"
         );
         assert!(has_field(line, "session_id=42"), "{line:?}");
+    }
+
+    /// **改行を含むプロファイルの名前でも、分解の行は1行のまま**（ADR-0070 §決定6）。
+    ///
+    /// プロファイルの名前は利用者が JSON のキーに書く自由な綴りで、プロファイルの読み手は改行を断らない。
+    /// 改行がそのまま行に出ると、名前の後ろ半分が別の行に見え、行で数える集計（パース成功率）が狂う。
+    #[test]
+    fn a_profile_name_with_a_newline_keeps_the_outcome_on_one_line() {
+        use crate::server::reply_origin::{FaceOrigin, LaunchOrigin, ReplyOrigin, TurnFace};
+        let origin = ReplyOrigin::for_turn(
+            &TurnFace::new(
+                std::sync::Arc::new(FaceOrigin::new(
+                    1,
+                    Some(std::sync::Arc::from("first\npc-a28-second-half")),
+                    Some(LaunchOrigin::for_tests("m.gguf", &["--lora", "a.gguf"])),
+                )),
+                "the-model".to_owned(),
+                crate::llm::Sampling::default().sent_samplers(),
+            ),
+            None,
+            &crate::llm::ChatRequest::new(vec![]),
+        )
+        .into_turn_origin();
+        let output = captured_under_default_filter(|| {
+            log_outcome(
+                ParseOutcome::Structured,
+                0,
+                ThinkingTally::default(),
+                RunawayTally::default(),
+                &no_leaks(),
+                session(),
+                EmptyRetry::default(),
+                &origin,
+            );
+        });
+
+        let line = line_containing(&output, "応答を分解しました");
+        assert!(
+            line.contains(r#"upstream_profile=Some("first\npc-a28-second-half")"#),
+            "名前は逃がした綴りで、分解の行の中に載る: {line:?}"
+        );
+        assert!(has_field(line, "upstream_adapters=1"), "{line:?}");
+        assert_eq!(
+            output
+                .lines()
+                .filter(|line| line.contains("pc-a28-second-half"))
+                .count(),
+            1,
+            "名前の後ろ半分が別の行に出た: {output}"
+        );
+        assert!(
+            !output
+                .lines()
+                .any(|line| line.starts_with("pc-a28-second-half")),
+            "{output}"
+        );
     }
 
     /// **6つの値がすべて、それぞれのラベルと `fell_back` で記録される。**
@@ -740,6 +833,7 @@ mod tests {
                     &no_leaks(),
                     session(),
                     EmptyRetry::default(),
+                    &TurnOrigin::default(),
                 );
             });
 
@@ -772,6 +866,7 @@ mod tests {
                 &no_leaks(),
                 session(),
                 EmptyRetry::default(),
+                &TurnOrigin::default(),
             );
         });
 
@@ -831,6 +926,7 @@ mod tests {
                 &turn.leaks,
                 session(),
                 EmptyRetry::default(),
+                &TurnOrigin::default(),
             );
         });
 
@@ -908,6 +1004,7 @@ mod tests {
                 &turn.leaks,
                 session(),
                 EmptyRetry::default(),
+                &TurnOrigin::default(),
             );
         });
 
@@ -944,6 +1041,7 @@ mod tests {
                 &turn.leaks,
                 session(),
                 EmptyRetry::default(),
+                &TurnOrigin::default(),
             );
         });
 
@@ -991,6 +1089,7 @@ mod tests {
                 &turn.leaks,
                 session(),
                 EmptyRetry::default(),
+                &TurnOrigin::default(),
             );
         });
 
@@ -1025,6 +1124,7 @@ mod tests {
                 &turn.leaks,
                 session(),
                 EmptyRetry::default(),
+                &TurnOrigin::default(),
             );
         });
 
@@ -1069,6 +1169,7 @@ mod tests {
                 &turn.leaks,
                 session(),
                 EmptyRetry::default(),
+                &TurnOrigin::default(),
             );
         });
 
@@ -1224,6 +1325,7 @@ mod tests {
                     &turn.leaks,
                     session(),
                     EmptyRetry::default(),
+                    &TurnOrigin::default(),
                 );
             });
 
@@ -1356,6 +1458,7 @@ mod tests {
                     &turn.leaks,
                     session(),
                     EmptyRetry::default(),
+                    &TurnOrigin::default(),
                 );
             });
 
@@ -1461,6 +1564,7 @@ mod tests {
                     &no_leaks(),
                     session(),
                     retry,
+                    &TurnOrigin::default(),
                 );
             });
             let line = line_containing(&output, "応答を分解しました");

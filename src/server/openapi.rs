@@ -197,7 +197,12 @@ const STABILITY_EXTENSION: &str = "x-personacore-stability";
 /// （設定を写して新しいキャラクターを作る。依頼は `handle` と任意の `display_name`、応答は作成と同じ 201 の `CharacterView`）。
 /// 失敗の形は既にあるものだけ（400 の識別子・表示名の理由と `invalid_body`、404 `character_not_found`、
 /// 409 `character_already_exists`）。口の追加なので小さい側。既存の口の形は変えていない。
-pub const API_VERSION: &str = "1.13";
+///
+/// **`1.14`**（作業単位 A-28 / ADR-0070 §決定6）: `GET …/messages` の1件（`MessageView`）に欄 `origin`
+/// （返答を何で作ったか —— プロファイルの名前・依頼したモデル・名乗った名前・起こした面の gguf のファイル名と拾った引数・
+/// その回に送った値。利用者の発言と、この版より前の返答と、読めない値は `null`）。応答の欄の追加だけなので小さい側。
+/// 既存の欄の意味は変えていない。
+pub const API_VERSION: &str = "1.14";
 
 /// **ルータに届いた要求への全部の応答に付ける、API の版のヘッダの名前**
 /// （HTTP では大文字小文字を区別しない。仕様書の `headers` の鍵もこの綴り）。
@@ -1938,6 +1943,14 @@ mod tests {
         ("ProfileInvalidDetail", "type"),
         ("ProfilesView", "path"),
         ("ProfilesView", "revision"),
+        // 返答の出どころ（ADR-0070 / 作業単位 A-28）。名前とファイル名は利用者の環境の綴り。
+        ("ReplyOrigin", "answered_name"),
+        ("ReplyOrigin", "gguf"),
+        ("ReplyOrigin", "model"),
+        ("ReplyOrigin", "personacore"),
+        ("ReplyOrigin", "profile"),
+        // 拾った引数の値（ファイル名・強さの数・層の番号）。
+        ("ReplyOriginAdapter", "values"),
         ("SaveRequest", "revision"),
         ("SessionListView", "character"),
         ("SessionSummaryView", "created_at"),

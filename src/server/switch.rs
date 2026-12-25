@@ -70,6 +70,7 @@ use super::config::{BindAddr, BodyFace, FaceSettings, ProfileContext};
 use super::context::{Candidate, FaceClient};
 use super::error::{ApiError, ErrorBody};
 use super::launch::{Armed, FaceState, LaunchPlan, Supervisor};
+use super::reply_origin::LaunchOrigin;
 use super::upstream::UpstreamReport;
 use super::upstreams::{ProfileFace, ProfileLaunch, UpstreamProfile, load_profiles};
 use crate::llm::{ApiKey, Sampling};
@@ -228,7 +229,7 @@ impl Switcher {
             ApiError::upstream_profile_not_found()
         })?;
 
-        let prepared = prepare(profile, &supervisor, &armed, self.bind_port)?;
+        let prepared = prepare(name, profile, &supervisor, &armed, self.bind_port)?;
         tracing::info!(
             upstream_profile = ?name,
             main = ?prepared.plan.touch[slot(ModelFace::Main)],
@@ -446,6 +447,11 @@ struct Prepared {
     candidates: [Option<Candidate>; 2],
     /// **切り替え先の面に書いたコンテキスト長**（ADR-0054 / 作業単位 A-13a-1）。
     profile_context: ProfileContext,
+    /// **切り替え先のプロファイルの名前**（ADR-0070 §決定4 / 作業単位 A-28）。
+    ///
+    /// 触る面の候補には [`Candidate::describing`] で付けてある。**触らない面は [`execute`] が名前だけを替える**
+    /// （送る相手は同じで、選ばれている名前だけが変わる）。
+    name: String,
 }
 
 /// **切り替え先の面から写す、宛先とモデル以外の値**（鍵・承認・サンプラの値 / `config::retarget_llm`）。
@@ -467,6 +473,7 @@ fn face_settings(face: &ProfileFace) -> FaceSettings<'_> {
 ///
 /// **残す子の gguf は見ない**——走っている子が掴んでいる。
 fn prepare(
+    name: &str,
     profile: &UpstreamProfile,
     supervisor: &Supervisor,
     armed: &Armed,
@@ -603,7 +610,18 @@ fn prepare(
         }
     };
 
-    let mut candidates = [Some(main), Some(sub)];
+    // **出どころの材料を候補に付ける**（ADR-0070 §決定4）。起こした面の記述は、その面を担う子のもの
+    // （残す子でも新しく起こす子でも、切り替え先のプロファイルに書かれた記述。外の上流なら `None`）。
+    let describe = |candidate: Candidate, face: ModelFace| {
+        candidate.describing(
+            name,
+            carrier(profile.launches(), face).map(|child| LaunchOrigin::of(child.launch())),
+        )
+    };
+    let mut candidates = [
+        Some(describe(main, ModelFace::Main)),
+        Some(describe(sub, ModelFace::Sub)),
+    ];
     for face in FACES {
         if plan.touch[slot(face)] == Touch::Untouched {
             candidates[slot(face)] = None;
@@ -613,6 +631,7 @@ fn prepare(
         plan,
         candidates,
         profile_context,
+        name: name.to_owned(),
     })
 }
 
@@ -629,6 +648,7 @@ async fn execute(supervisor: &mut Supervisor, armed: &Armed, prepared: Prepared)
         plan,
         mut candidates,
         profile_context,
+        name,
     } = prepared;
 
     // 1. **残さない子を止め、終了を待つ。**
@@ -641,6 +661,9 @@ async fn execute(supervisor: &mut Supervisor, armed: &Armed, prepared: Prepared)
     //    **明示のコンテキスト長も切り替え先のものにする**（ADR-0054 §決定3）。
     for face in FACES {
         let Some(candidate) = candidates[slot(face)].take() else {
+            // **触らない面は、出どころの材料の名前だけを替える**（ADR-0070 §決定4）。クライアント・版・起こした面の
+            // 記述はそのまま —— 宛先・綴り・担う子が同じなので、送る相手は変わらない。
+            armed.clients.name_profile(face, Some(&name));
             continue;
         };
         armed

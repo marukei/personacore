@@ -927,6 +927,7 @@ mod tests {
     use crate::prompt::{CountedParts, PromptInput, build_prompt};
     use crate::server::empty_retry::test_upstream::{Again, Chunks};
     use crate::server::extract::Extraction;
+    use crate::server::reply_origin::TurnOrigin;
     use crate::server::seal::TurnSeal;
     use crate::store::Store;
     use crate::testlog::{
@@ -1103,6 +1104,7 @@ mod tests {
                         USER_MESSAGE,
                         Vec::new(),
                         Extraction::quiet_for_tests(store.clone()),
+                        TurnOrigin::default(),
                     ),
                     // **本番の入口と同じ初期値。** この helper の上流は
                     // 待たずに次を返すので、無通信の報告は最後まで出ない。
@@ -1860,6 +1862,7 @@ mod tests {
             USER_MESSAGE,
             Vec::new(),
             Extraction::quiet_for_tests(store.clone()),
+            TurnOrigin::default(),
         );
 
         let output = captured_with_filter(PERSIST_ORDER_FILTER, || {
@@ -2166,6 +2169,7 @@ mod tests {
                     USER_MESSAGE,
                     Vec::new(),
                     Extraction::quiet_for_tests(store.clone()),
+                    TurnOrigin::default(),
                 ),
                 redo,
             );

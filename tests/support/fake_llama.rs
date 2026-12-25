@@ -38,6 +38,7 @@
 //! | `--pc-ctx <N>` | `/v1/models` の `meta.n_ctx` に `N` を名乗る（**載ったら測り直す**ことを見る腕） |
 //! | `--pc-exit-after <秒>` | 待ち受けたまま、その秒数で**自分で終了する**（実行ファイル経由の腕が `kill` しか送れないので、**生きた偽物に上限を付ける**） |
 //! | `--pc-loading <秒>` | 起きてからその秒数のあいだ、**どの綴りにも 503 を返す**（「載せている最中」の腕 / 作業単位 B-51）。返すたびに標準出力へ `LOADING_LINE` を1行書く |
+//! | `--pc-chat <本文>` | `/v1/chat/completions` に**その本文で答える**（ストリーミングでない形だけ / 作業単位 A-28）。無ければ 404 |
 //!
 //! **⚠ `--host` にワイルドカード（`0.0.0.0` / `::` 等）が1つでもあれば、待ち受けずに終わる**
 //! （終了コード 97 / 作業単位 F-4b-2）。**変異検査で personacore の検証を外しても、
@@ -81,6 +82,10 @@ const EXIT_AFTER_FLAG: &str = "--pc-exit-after";
 /// 読み終わるまでは**どの綴りにも** `503`（`Loading model`）を返す
 /// ——`/api/v0/models` も `/v1/models` も。**両方の読み手が失敗する形**を作るのはこの腕だけ。
 const LOADING_FLAG: &str = "--pc-loading";
+
+/// **`/v1/chat/completions` に、この本文で答える**（ストリーミングでない形だけ / 作業単位 A-28）。
+/// **無ければチャットは 404**（今までどおり）。起こした面の返答に出どころが残ることを見る腕が使う。
+const CHAT_FLAG: &str = "--pc-chat";
 
 /// **503 を返したたびに標準出力へ書く1行**（`upstream-logs/*.out.log` に落ちる）。
 ///
@@ -136,6 +141,8 @@ fn main() {
 
     // **窓は起動時に1度だけ読む。** 応答のたびに読み直しても同じ答えになる。
     let context_length = value_of(CTX_FLAG);
+    // **チャットに答えるときの本文**（`--pc-chat`。無ければチャットは 404 のまま）。
+    let chat_reply = value_of(CHAT_FLAG);
 
     // **載せている最中の締め切り。起きた時点から数える**（待ち受けより前に決める）。
     let loading_until = value_of(LOADING_FLAG)
@@ -172,16 +179,27 @@ fn main() {
         if reader.read_line(&mut request_line).is_err() {
             continue;
         }
-        // 残りのヘッダを読み捨てる（本文は受け取らない）。
+        // 残りのヘッダを読み捨てる。**本文の長さだけ覚える**（チャットに答える腕が本文を読み切るため）。
+        let mut body_length = 0usize;
         loop {
             let mut line = String::new();
             match reader.read_line(&mut line) {
                 Ok(0) => break,
                 Ok(_) if line.trim().is_empty() => break,
-                Ok(_) => {}
+                Ok(_) => {
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        body_length = value.trim().parse().unwrap_or(0);
+                    }
+                }
                 Err(_) => break,
             }
         }
+        // **本文は読み切ってから答える**（読み残したまま閉じると、相手には応答の前に接続のリセットが届きうる）。
+        // 中身は見ない。
+        let mut body = vec![0u8; body_length];
+        let _ = std::io::Read::read_exact(&mut reader, &mut body);
 
         // **`/v1/models` だけ答える。** `/api/v0/models` は 404
         // ——本物の `llama-server` と同じ（作業単位 G-2）。
@@ -206,6 +224,21 @@ fn main() {
             let body = format!(
                 "{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\"{meta}}}]}}",
                 json_string(&model)
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        } else if let Some(reply) = chat_reply
+            .as_deref()
+            .filter(|_| path.ends_with("/v1/chat/completions"))
+        {
+            // **チャットに答える腕**（`--pc-chat` / 作業単位 A-28）。ストリーミングでない形だけ。
+            let body = format!(
+                "{{\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion\",\"created\":1,\"model\":{},\
+                 \"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"finish_reason\":\"stop\"}}]}}",
+                json_string(&model),
+                json_string(reply)
             );
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

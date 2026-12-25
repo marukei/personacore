@@ -270,6 +270,19 @@ const SWITCH_MIRRORED = ["SwitchRequest"] as const;
  */
 const LISTENING_PORT_MIRRORED = ["ServerView", "SavePortView", "SavePortRequest"] as const;
 
+/**
+ * **写し元が `src/server/reply_origin.rs` のもの**（作業単位 A-28 / ADR-0070 §決定2 / `MessageView.origin`）。
+ *
+ * **4つとも `Serialize` と `Deserialize` の両方を持つ**（DB の JSON を読み戻すため）ので、**応答の向きを名乗って読む**
+ * （`rustFieldsAs(…, "serialize")`）。
+ */
+const REPLY_ORIGIN_MIRRORED = [
+  "ReplyOrigin",
+  "ReplyOriginAdapter",
+  "ReplyOriginSent",
+  "ReplyOriginEndTokenBias",
+] as const;
+
 /** `api.ts` にあるが、写し元が `admin.rs` ではないもの。 */
 const FE_ONLY = ["ErrorBody", "ApiErrorDetail"] as const;
 
@@ -315,6 +328,11 @@ const API_TS = readFileSync(
 
 const UPSTREAMS_RS = readFileSync(
   fileURLToPath(new URL("../../src/server/upstreams.rs", import.meta.url)),
+  "utf8",
+);
+
+const REPLY_ORIGIN_RS = readFileSync(
+  fileURLToPath(new URL("../../src/server/reply_origin.rs", import.meta.url)),
   "utf8",
 );
 
@@ -368,6 +386,7 @@ describe("欄名は写し元と一致する", () => {
         ...PROFILE_EDITOR_MIRRORED,
         ...SWITCH_MIRRORED,
         ...LISTENING_PORT_MIRRORED,
+        ...REPLY_ORIGIN_MIRRORED,
         ...FE_ONLY,
         ...SAMPLING_KEYS_MIRRORED,
       ]),
@@ -440,6 +459,26 @@ describe("上流の欄名は写し元と一致する（`src/server/upstream.rs`�
     // **その逆も。**
     expect(rustFieldsOf(UPSTREAM_RS, "MeasuredView").length).toBeGreaterThan(0);
     expect(() => rustFieldsOf(ADMIN_RS, "MeasuredView")).toThrow();
+  });
+});
+
+/**
+ * **返答の出どころの欄名も写しである**（作業単位 A-28 / `src/server/reply_origin.rs`）。
+ *
+ * **走査は同じ関数**（`./support/rust-wire`）。広げたのはこの1ファイルだけ。
+ */
+describe("返答の出どころの欄名は写し元と一致する（`reply_origin.rs`）", () => {
+  it.each(REPLY_ORIGIN_MIRRORED)("`%s` の欄が `reply_origin.rs` と一致する", (name) => {
+    expect(labelsOf(tsFieldsOf(API_TS, name))).toEqual(
+      labelsOf(rustFieldsAs(REPLY_ORIGIN_RS, name, "serialize")),
+    );
+  });
+
+  /** **一覧が痩せたら赤くなる。** */
+  it("`reply_origin.rs` の `serde` を通る構造体を1つ残らず分類してある", () => {
+    expect(new Set(rustStructNamesOf(REPLY_ORIGIN_RS))).toEqual(
+      new Set<string>(REPLY_ORIGIN_MIRRORED),
+    );
   });
 });
 

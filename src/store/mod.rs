@@ -39,7 +39,8 @@ pub use character::CharacterSettings;
 pub use drift::{DriftVoteRecord, DriftVoteTally, DriftWrite, StoredDriftCharge, StoredDriftVote};
 pub use memory::RecallScope;
 pub use session::{
-    AppendedTurn, MessagePage, OpeningText, RecallBoundary, RecentHistory, Session, SessionSummary,
+    AppendedTurn, MessagePage, OpeningText, PagedMessage, RecallBoundary, RecentHistory, Session,
+    SessionSummary, StoredOrigin,
 };
 
 // 行の型は `domain` に置いてある（純粋モジュールが sqlx を引き込まないため。

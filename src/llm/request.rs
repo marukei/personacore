@@ -573,6 +573,18 @@ impl ChatRequest {
             end_token_bias: None,
         }
     }
+
+    /// **この要求が `reasoning_effort` の欄に実際に載せる綴り**（[`wire_request`] と同じ決め方 /
+    /// ADR-0070 §決定2 の `sent` / 作業単位 A-28 = marukei/personacore#98）。
+    ///
+    /// **[`Self::reasoning_effort`] が `None` でも欄は載る**（既定の `"none"` / [`RequestPolicy`]）——
+    /// 「送らなかった」とは書けないので、送った綴りを返す。既定の綴りを写さず、本文を組む関数と同じ1組から読む。
+    #[must_use]
+    pub fn sent_reasoning_effort(&self) -> &'static str {
+        RequestPolicy::PERSONACORE
+            .thinking(self.reasoning_effort)
+            .reasoning_effort
+    }
 }
 
 /// **本文の面に書ける思考の量**（[ADR-0059](../../docs/adr/0059-thinking-and-response-room-in-the-upstream-profile.md)
@@ -1914,6 +1926,33 @@ mod tests {
     fn to_value(request: &ChatRequest, stream: bool) -> Value {
         serde_json::to_value(wire_request(&model(), request, stream, Sampling::default()))
             .expect("送信本文は JSON にできること")
+    }
+
+    /// **`sent_reasoning_effort` は、線の `reasoning_effort` の欄と同じ綴りを言う**（ADR-0070 §決定2 /
+    /// 作業単位 A-28）。載せない回（`None`）も、欄は既定の綴りで載る。
+    #[test]
+    fn the_sent_reasoning_effort_is_what_the_wire_carries() {
+        for effort in [
+            None,
+            ReasoningEffort::parse("low"),
+            ReasoningEffort::parse("none"),
+        ] {
+            let request = ChatRequest {
+                reasoning_effort: effort,
+                ..ChatRequest::new(vec![])
+            };
+            assert_eq!(
+                to_value(&request, false)["reasoning_effort"],
+                json!(request.sent_reasoning_effort()),
+                "{effort:?}"
+            );
+        }
+        let low = ChatRequest {
+            reasoning_effort: ReasoningEffort::parse("low"),
+            ..ChatRequest::new(vec![])
+        };
+        assert_eq!(low.sent_reasoning_effort(), "low");
+        assert_eq!(ChatRequest::new(vec![]).sent_reasoning_effort(), "none");
     }
 
     /// **線に実際に乗るバイト列。** `reqwest` の `.json()` が通るのはこちら。

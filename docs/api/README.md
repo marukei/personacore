@@ -201,7 +201,7 @@ itself. It is served with `--no-ui` too, because it is part of the API, not of t
 carries the API version:
 
 ```
-x-personacore-api-version: 1.13
+x-personacore-api-version: 1.14
 ```
 
 That includes errors, 404 and 405 responses, the event stream and `/openapi.json`.
@@ -600,6 +600,32 @@ cannot be listed through the API (a known conversation id can still be read).
 Each message carries the reply exactly as the model produced it (`raw_content`) and,
 for replies, personacore's split into dialogue and narration.
 
+Each reply also says what produced it (`origin`): the upstream profile that was selected
+(`profile`), the model that was requested (`model`), the name the upstream gave for itself
+(`answered_name`, `null` when it is not known or, once cut, is longer than 512 bytes), and, when
+personacore started the upstream, the file name of the model file (`gguf`) and the
+arguments that change the model's weights or internals (`adapters`, with file names only;
+the five argument names it can hold are the `enum` of `ReplyOriginAdapter.arg` in the
+OpenAPI document). `model` and `answered_name` are cut to the file name only when they look
+like a path; a `vendor/model` name is kept as it is.
+
+`origin.sent` holds these values as personacore sent them upstream for that turn, not as
+they are written in the profile: `temperature`, `repeat_penalty`, `presence_penalty`,
+`reasoning_effort`, `max_tokens` and `end_token_bias`. `temperature`, `max_tokens` and
+`end_token_bias` are `null` on turns where they were not sent. The other sampler settings
+(`top_k`, `top_p`, `min_p`) are not recorded.
+
+The profile's endpoint and key fields are not recorded, and nothing is read from `args` but
+those five arguments. This is a narrow pick, not a filter that finds
+secrets: whatever is written as the value of one of those arguments is kept as a file name
+unless it starts with `-`, even when it is a key meant for the argument before it, and a
+directory name that contains a comma can leave a part of itself behind. A `model` or
+`answered_name` that does not look like a path is not cut: this includes a relative path
+written with `/` that does not end in `.gguf`, such as `models/sub/foo.bin`.
+
+`origin` is `null` for the user's messages, for replies written before API `1.14`, and for a
+value that cannot be read; the conversation itself is not affected by an unreadable `origin`.
+
 Messages are paged: the response says which `limit` it used and whether older messages
 exist (`has_older`). To read further back, pass `?before=<id>` with the id of the oldest
 message you already have. You may pass `?limit=` up to a maximum; a larger value is
@@ -958,7 +984,7 @@ header.
 
 ## Versioning and compatibility
 
-The current API version is `1.13`.
+The current API version is `1.14`.
 
 The API version is kept separately from the application version and is stated in the
 OpenAPI document (`info.version`) and in the `X-Personacore-Api-Version` header. The
@@ -994,6 +1020,12 @@ segment (such as `v1`) into the paths under `/admin`.
   working; requests that reached personacore some other way (for example through another
   host name) may start to be refused within `1.x`. The `Host` / `Origin` checks were added
   this way.
+
+Changes in `1.14` (from `1.13`): each message in
+`GET /admin/characters/{handle}/sessions/{session_id}/messages` has a new field, `origin`,
+that says what produced a reply (see [Conversation history](#conversation-history)). It is
+`null` for the user's messages and for replies written before this version. No other
+field changed.
 
 Changes in `1.13` (from `1.12`): a new route, `POST /admin/characters/{handle}/copies`, that
 creates a new character from a character's settings (see

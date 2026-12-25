@@ -77,6 +77,7 @@ function message(id: number, role: "user" | "assistant", raw: string): MessageVi
     narration: null,
     raw_content: raw,
     created_at: "2026-09-26T00:00:00Z",
+    origin: null,
   };
 }
 

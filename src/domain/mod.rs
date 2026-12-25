@@ -24,6 +24,7 @@ mod drift_ledger;
 mod history_window;
 mod memory;
 mod message;
+mod reply_origin;
 mod response_length;
 mod runaway;
 mod selector;
@@ -80,6 +81,7 @@ pub use memory::{
     MemoryId, NewMemory, Subject, SupersededMemory, UnreadableMemory,
 };
 pub use message::{Message, MessageId, NewMessage, Role};
+pub use reply_origin::{ADAPTER_ARGS, AdapterArg, adapter_args, file_name_of};
 pub use response_length::{ResponseLength, ResponseLengthError};
 pub use runaway::{
     FoldedRunaway, RUNAWAY_CUT_CHARS, RUNAWAY_MAX_PERIOD, RUNAWAY_MIN_CHARS, RUNAWAY_MIN_COPIES,
