@@ -407,6 +407,45 @@ describe("毎秒変わる欄は、告げる側に積まない", () => {
   });
 });
 
+describe("返答の印の操作は、告げる要素の中で告げない囲みに入る（作業単位 A-29b）", () => {
+  /**
+   * **印の操作は、保存まで届いた返答の中＝告げる囲み（`ol.turns`）の中に生える。**
+   * 告げる囲みのままだと、操作を開くたびに7つの釦が読み上げの列へ積まれ、**受信中の本文の増分に割り込む。**
+   * **部品の囲みが `aria-live="off"` を名乗り、告げる要素は1つのまま**であることを見る
+   * （**値まで見る** —— 上の `theLiveRegion` と同じ理由）。
+   */
+  it("完結した回の印の操作は `aria-live=\"off\"` の囲みの中にあり、開いても告げる要素は1つのまま", async () => {
+    scripts = [[delta(FIRST_CHUNK), DONE_EVENT]];
+
+    const app = mount(ChatView, { target });
+    try {
+      await waitForCharacters();
+      const region = theLiveRegion();
+      submit(DRAFT);
+
+      const toggle = await vi.waitFor(() => {
+        const found = [...region.querySelectorAll<HTMLButtonElement>("button")].find(
+          (button) => button.textContent?.trim() === "印を付ける",
+        );
+        expect(found, "完結した回に印の操作が在ること").toBeDefined();
+        return found as HTMLButtonElement;
+      });
+      const host = toggle.parentElement?.closest<HTMLElement>("[aria-live]");
+      expect(host).not.toBeNull();
+      expect(host).not.toBe(region);
+      expect(host?.getAttribute("aria-live")).toBe("off");
+
+      toggle.click();
+      flushSync();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      flushSync();
+      expect(theLiveRegion()).toBe(region);
+    } finally {
+      unmount(app);
+    }
+  });
+});
+
 describe("断りは、その文言を持ったまま割り込んで告げる", () => {
   it("一覧が取れなかったときの断り", async () => {
     charactersFail = true;

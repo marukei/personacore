@@ -990,7 +990,8 @@ export interface MessageView {
   origin: ReplyOrigin | null;
   /**
    * **利用者がその返答に付けた印**（ADR-0071 §決定4 / 作業単位 A-29a / API `1.15`）。
-   * 表の順。**利用者の発言と印の無い返答は空の配列。** 画面はまだ読まない（A-29b）。
+   * 表の順。**利用者の発言と印の無い返答は空の配列。** 会話の画面が、印の操作を開かなくても読める形で出す
+   * （作業単位 A-29b / `ReplyMarks.svelte`）。
    */
   marks: ReplyMarkKind[];
 }
@@ -2239,16 +2240,19 @@ export function listSessionMessages(
  * 上の「会話を書く・消す関数を生やさない」はこれに反しない。
  *
  * `sessionId` / `body.message_id` は**サーバが返した id**。**`handle` は必ずエスケープする。**
+ * `signal` は、部品が消えたときに応答を待たずに落とすため（作業単位 A-29b。**落としても、届いた依頼は取り消せない**）。
  */
 export function markReply(
   handle: string,
   sessionId: number,
   body: MarkReplyRequest,
+  signal?: AbortSignal,
 ): Promise<ReplyMarksView> {
   return sendJson<ReplyMarksView>(
     "POST",
     `/admin/characters/${encodeURIComponent(handle)}/sessions/${sessionId}/marks`,
     body,
+    signal,
   );
 }
 
