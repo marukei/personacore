@@ -979,6 +979,48 @@ impl ApiError {
         }
     }
 
+    /// 印を付けようとした番号が、**その会話のメッセージでない**（ADR-0071 §決定3 / 作業単位 A-29a）。
+    ///
+    /// ほかの会話（ほかのキャラクターの会話を含む）の番号と、どこにも無い番号を**分けない** ——
+    /// 判定は `Store::mark_reply` の1文で、どちらもこの会話からは見えない。
+    /// **`session_not_found` に潰さない**（会話は在る。直すのは本文の `message_id`）。
+    #[must_use]
+    pub const fn message_not_found() -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            message: "指定されたメッセージはその会話にありません",
+            kind: "invalid_request_error",
+            code: Some("message_not_found"),
+        }
+    }
+
+    /// 利用者の発言に印を付けようとした（ADR-0071 §決定3 —— 印を付けられるのは返答だけ）。
+    ///
+    /// **`message_not_found` に潰さない** —— 番号はその会話のもので、指す相手を取り違えている。
+    #[must_use]
+    pub const fn message_not_a_reply() -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: "印を付けられるのは返答だけです",
+            kind: "invalid_request_error",
+            code: Some("message_not_a_reply"),
+        }
+    }
+
+    /// 印の種類の綴りが違う（ADR-0071 §決定1・3）。
+    ///
+    /// **`invalid_body` に潰さない**（欄の形は正しく、綴りだけが違う / `invalid_agreement_ending` と同じ立場）。
+    /// 文言の綴りは `domain::ReplyMarkKind` の表の順の写し（`the_mark_kind_message_names_every_kind` が突き合わせる）。
+    #[must_use]
+    pub const fn invalid_mark_kind() -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: "印の種類は refused / too_long / too_short / out_of_voice / unnatural_wording / confused_identity / good のどれかです",
+            kind: "invalid_request_error",
+            code: Some("mark_kind_unknown"),
+        }
+    }
+
     /// 会話のページの指定（`before` / `limit`）が**範囲の外**（作業単位 D-12c-1）。
     ///
     /// **`invalid_query` に潰さない。** あちらは「読めない」（数でない・知らない欄）で、
@@ -1717,6 +1759,9 @@ pub fn error_catalog() -> Vec<(&'static str, ErrorShape)> {
     entry!(model_not_found);
     entry!(model_archived);
     entry!(session_not_found);
+    entry!(message_not_found);
+    entry!(message_not_a_reply);
+    entry!(invalid_mark_kind);
     entry!(message_page_out_of_range);
     entry!(no_user_message);
     entry!(unsupported_message_content);
@@ -1852,6 +1897,20 @@ mod tests {
         }
     }
 
+    /// **印の種類の文言は、`ReplyMarkKind` の綴りを表の順に全部挙げる**（ADR-0071 §決定1）。
+    ///
+    /// 文言は `const` なので綴りを写してある。種類を足して文言を直し忘れると、ここで止まる。
+    #[test]
+    fn the_mark_kind_message_names_every_kind() {
+        let listed = crate::domain::ReplyMarkKind::ALL
+            .map(crate::domain::ReplyMarkKind::label)
+            .join(" / ");
+        assert_eq!(
+            ApiError::invalid_mark_kind().message,
+            format!("印の種類は {listed} のどれかです")
+        );
+    }
+
     /// 管理 API のエラーは**すべて互いに区別できる**（同じ応答に潰さない）。
     ///
     /// **`conflicting_unnormalized_name` は 0004b-2 で消えた**ので、ここには並ばない
@@ -1914,6 +1973,11 @@ mod tests {
             ApiError::agreement_not_active(),
             // **提案の採否**（作業単位 A-12c-1）。終わらせる口の衝突（`agreement_not_active`）と潰さない。
             ApiError::agreement_not_proposed(),
+            // **返答の印**（ADR-0071 §決定3 / 作業単位 A-29a）。会話の不在（`session_not_found`）と潰さない。
+            ApiError::session_not_found(),
+            ApiError::message_not_found(),
+            ApiError::message_not_a_reply(),
+            ApiError::invalid_mark_kind(),
         ];
 
         for (i, left) in errors.iter().enumerate() {
@@ -1977,9 +2041,15 @@ mod tests {
             ApiError::invalid_agreement_kind(),
             ApiError::invalid_agreement_keeper(),
             ApiError::invalid_agreement_ending(),
+            ApiError::message_not_a_reply(),
+            ApiError::invalid_mark_kind(),
         ] {
             assert_eq!(error.status(), StatusCode::BAD_REQUEST);
         }
+        assert_eq!(
+            ApiError::message_not_found().status(),
+            StatusCode::NOT_FOUND
+        );
         // **取り決めの状態との衝突は 409、指した先が無いのは 404**（作業単位 A-12a）。
         assert_eq!(
             ApiError::agreement_limit_reached().status(),

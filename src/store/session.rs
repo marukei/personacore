@@ -15,8 +15,8 @@ use sqlx::sqlite::SqliteRow;
 
 use super::{Store, StoreError};
 use crate::domain::{
-    CharacterId, HISTORY_READ_CAP, Message, MessageId, NewMessage, ResponseLength, Role, SessionId,
-    first_turn_to_read, memory_boundary_turn,
+    CharacterId, HISTORY_READ_CAP, Message, MessageId, NewMessage, ReplyMarkKind, ResponseLength,
+    Role, SessionId, first_turn_to_read, memory_boundary_turn,
 };
 
 /// `session` テーブルの1行。
@@ -88,6 +88,9 @@ pub struct PagedMessage {
     pub message: Message,
     /// **`message.origin` の列の中身**（[ADR-0070](../../docs/adr/0070-each-reply-remembers-what-made-it.md) §決定5）。
     pub origin: StoredOrigin,
+    /// **その返答に利用者が付けた印**（[ADR-0071](../../docs/adr/0071-marks-the-user-puts-on-replies.md) §決定4 /
+    /// 作業単位 A-29a）。表の順。利用者の発言と、印の無い返答は空。知らない綴りの印は飛ばしてある。
+    pub marks: Vec<ReplyMarkKind>,
 }
 
 /// **`message.origin` に保存されていたもの**（ADR-0070 §決定1・5 / 作業単位 A-28 = marukei/personacore#98）。
@@ -918,7 +921,27 @@ impl Store {
             messages.push(PagedMessage {
                 message: message_from_row(row, session_id)?,
                 origin: stored_origin_from_row(row),
+                marks: Vec::new(),
             });
+        }
+        // **返答の印はページごとに1回で引く**（ADR-0071 §決定4 / 作業単位 A-29a）。返答ごとに引かない。
+        // ページは古い順に並んでいるので、両端の番号がそのまま範囲になる。
+        if let (Some(first), Some(last)) = (messages.first(), messages.last()) {
+            let mut marks = super::message_mark::marks_in_range(
+                &self.pool,
+                session_id,
+                first.message.id.get(),
+                last.message.id.get(),
+            )
+            .await?;
+            for paged in &mut messages {
+                // **利用者の発言には印を載せない**（付ける口が断るので、在るのは DB を直接触った行だけ）。
+                if paged.message.role == Role::Assistant
+                    && let Some(kinds) = marks.remove(&paged.message.id.get())
+                {
+                    paged.marks = kinds;
+                }
+            }
         }
         Ok(MessagePage {
             messages,
@@ -1163,7 +1186,7 @@ const fn role_to_db(role: Role) -> &'static str {
 ///
 /// **trim や小文字化はしない。** 受理を広げると、CHECK を通らない値を
 /// アプリ層だけが受け入れる非対称ができる。
-fn role_from_db(stored: &str) -> Option<Role> {
+pub(super) fn role_from_db(stored: &str) -> Option<Role> {
     match stored {
         "user" => Some(Role::User),
         "assistant" => Some(Role::Assistant),

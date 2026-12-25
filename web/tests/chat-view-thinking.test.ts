@@ -141,6 +141,7 @@ function stubFetch(): void {
           raw_content: "昔の話",
           created_at: "2026-10-24T00:00:00Z",
           origin: null,
+          marks: [],
         },
         {
           id: 2,
@@ -150,6 +151,7 @@ function stubFetch(): void {
           raw_content: historyReply ?? "",
           created_at: "2026-10-24T00:00:00Z",
           origin: null,
+          marks: [],
         },
       ];
       return Promise.resolve(

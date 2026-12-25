@@ -185,6 +185,20 @@ async fn populate_grown_rows(store: &Store, character: CharacterId) {
         .execute(pool)
         .await
         .expect("generated_image");
+    // **返答の印**（ADR-0071 §決定2 / 作業単位 A-29a）。**複製には写さない**（会話を写さないので、付く相手が無い）。
+    let reply: i64 = sqlx::query_scalar(
+        "INSERT INTO message (session_id, role, raw_content) VALUES (?, 'assistant', '「やあ」') RETURNING id",
+    )
+    .bind(session)
+    .fetch_one(pool)
+    .await
+    .expect("message（返答）");
+    exec("INSERT INTO message_mark (message_id, session_id, kind) VALUES (?, ?, 'good')")
+        .bind(reply)
+        .bind(session)
+        .execute(pool)
+        .await
+        .expect("message_mark");
     exec("INSERT INTO stat_drift_vote (character_id, session_id, axis, delta) VALUES (?, ?, '好奇心', 'up')")
         .bind(id)
         .bind(session)
@@ -871,7 +885,7 @@ async fn attribute_keys_that_collide_after_normalising_stop_the_copy() {
 ///
 /// `tests/store_character_archive.rs` の `OWNED_ROWS` と同じ形。表の名前はバインドできないので、
 /// **文字列を連結せずリテラルの SQL を並べる。**
-const OWNED_ROWS: [(&str, &str); 18] = [
+const OWNED_ROWS: [(&str, &str); 19] = [
     (
         "agreement_transition",
         "SELECT count(*) FROM agreement_transition \
@@ -908,6 +922,12 @@ const OWNED_ROWS: [(&str, &str); 18] = [
         "message",
         "SELECT count(*) FROM message \
          JOIN session ON session.id = message.session_id WHERE session.character_id = ?",
+    ),
+    // **返答の印は写さない**（ADR-0071 §決定2 / 作業単位 A-29a）。
+    (
+        "message_mark",
+        "SELECT count(*) FROM message_mark \
+         JOIN session ON session.id = message_mark.session_id WHERE session.character_id = ?",
     ),
     (
         "session",

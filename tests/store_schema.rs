@@ -246,7 +246,7 @@ type IndexShape = (String, String, Vec<(String, i64)>);
 /// > **`character.handle` の一意性そのものは残っている**（列の `UNIQUE` =
 /// > `sqlite_autoindex_character_1`。この表には載せない自動生成の索引で、
 /// > `character_handle_must_be_unique` が実挙動で見ている）。
-const EXPECTED_INDEXES: [ExpectedIndex; 12] = [
+const EXPECTED_INDEXES: [ExpectedIndex; 13] = [
     // **取り決めの履歴は取り決めごとに追記の順で辿る**（ADR-0051 / 作業単位 A-12a）。
     (
         "agreement_transition_agreement_idx",
@@ -276,6 +276,13 @@ const EXPECTED_INDEXES: [ExpectedIndex; 12] = [
         "memory_character_idx",
         "memory",
         &[("character_id", 0), ("created_at", 0)],
+    ),
+    // **返答の印は会話のページごとに1回で引く**（ADR-0071 §決定4 / 作業単位 A-29a）——
+    // `session_id` とページの返答の番号の範囲で絞る。主キー（`message_id`, `kind`）の自動索引とは別に要る。
+    (
+        "message_mark_session_idx",
+        "message_mark",
+        &[("session_id", 0), ("message_id", 0)],
     ),
     (
         "message_session_idx",
@@ -329,8 +336,9 @@ async fn count_rows(store: &Store, sql: &'static str) -> i64 {
         .expect("行数を取得できること")
 }
 
-/// マイグレーションが適用でき、18テーブルが過不足なく存在する。
+/// マイグレーションが適用でき、19テーブルが過不足なく存在する。
 ///
+/// **`message_mark` は 0021 で増えた**（ADR-0071 §決定2 / 作業単位 A-29a = marukei/personacore#100）。
 /// **`character_agreement` / `agreement_transition` は 0018 で増えた**（ADR-0051 §決定1 / 作業単位 A-12a）。
 ///
 /// **`character_attribute` は 0009 で増えた**（ADR-0009 / 作業単位 12a）。
@@ -340,9 +348,9 @@ async fn count_rows(store: &Store, sql: &'static str) -> i64 {
 /// **`stat_axis_candidate` / `stat_axis_candidate_transition` / `stat_axis_trial_vote` は 0015 で増えた**
 /// （ADR-0046 §決定6 / 作業単位 A-9a）。
 /// **`stat_axis_discovery_attempt` は 0016 で増えた**（ADR-0046 §決定2 / 作業単位 A-9b）。
-/// docs/03-data-model.md の 8 テーブル + 10 で、`character_fact`（散文）はまだ無い。
+/// docs/03-data-model.md の 8 テーブル + 11 で、`character_fact`（散文）はまだ無い。
 #[tokio::test]
-async fn migration_creates_exactly_eighteen_tables() {
+async fn migration_creates_exactly_nineteen_tables() {
     let (_dir, store) = setup().await;
 
     let rows = sqlx::query(
@@ -371,6 +379,7 @@ async fn migration_creates_exactly_eighteen_tables() {
             "generated_image",
             "memory",
             "message",
+            "message_mark",
             "session",
             "stat_alloc",
             "stat_axis_candidate",
@@ -382,8 +391,8 @@ async fn migration_creates_exactly_eighteen_tables() {
             "summary",
         ],
         "docs/03-data-model.md の8テーブル + character_attribute + stat_drift_vote + \
-         stat_drift_charge + attribute_revision + 軸の候補の3枚 + 試みの表 + 取り決めの2枚が\
-         過不足なく作られること"
+         stat_drift_charge + attribute_revision + 軸の候補の3枚 + 試みの表 + 取り決めの2枚 + \
+         返答の印が過不足なく作られること"
     );
 }
 
@@ -6149,6 +6158,91 @@ async fn the_origin_column_leaves_existing_messages_null() {
             personacore::store::StoredOrigin::Absent,
             personacore::store::StoredOrigin::Absent
         ]
+    );
+    store.close().await;
+}
+
+/// **`0021` は既存の会話を1行も変えず、印の無い表を足すだけ**（ADR-0071 §決定2 / 作業単位 A-29a =
+/// marukei/personacore#100）。移行の後も会話を読む口は読め、どの1件の印も空。
+#[tokio::test]
+async fn the_mark_table_arrives_empty_and_leaves_existing_messages_alone() {
+    let dir = tempfile::tempdir().expect("一時ディレクトリを作成できること");
+    let path = dir.path().join("legacy.sqlite");
+
+    let before: Vec<String> = {
+        let (_subset, pool) = apply_migrations_up_to(&path, 20).await;
+        sqlx::query(
+            "INSERT INTO character (id, handle, display_name, base_persona) VALUES (3, 'aoi', '葵', '静かな司書。')",
+        )
+        .execute(&pool)
+        .await
+        .expect("キャラクターを入れられること");
+        sqlx::query("INSERT INTO session (id, character_id) VALUES (7, 3)")
+            .execute(&pool)
+            .await
+            .expect("セッションを入れられること");
+        for (id, role, raw) in [
+            (11_i64, "user", "こんにちは"),
+            (12, "assistant", "「やあ」"),
+        ] {
+            sqlx::query(
+                "INSERT INTO message (id, session_id, role, raw_content) VALUES (?, 7, ?, ?)",
+            )
+            .bind(id)
+            .bind(role)
+            .bind(raw)
+            .execute(&pool)
+            .await
+            .expect("メッセージを入れられること");
+        }
+        let rows = sqlx::query_scalar(
+            "SELECT quote(id) || quote(session_id) || quote(role) || quote(raw_content) || \
+             quote(created_at) || quote(origin) FROM message ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("読めること");
+        pool.close().await;
+        rows
+    };
+
+    let store = Store::connect(&path)
+        .await
+        .expect("0021 を当てて開けること");
+    let after: Vec<String> = sqlx::query_scalar(
+        "SELECT quote(id) || quote(session_id) || quote(role) || quote(raw_content) || \
+         quote(created_at) || quote(origin) FROM message ORDER BY id",
+    )
+    .fetch_all(store.pool())
+    .await
+    .expect("読めること");
+    assert_eq!(after, before, "既存の会話を1行も変えないこと");
+    let marks: i64 = sqlx::query_scalar("SELECT count(*) FROM message_mark")
+        .fetch_one(store.pool())
+        .await
+        .expect("表があること");
+    assert_eq!(marks, 0);
+
+    let aoi = store
+        .find_character_by_handle(&Handle::parse("aoi").expect("正当な名前であること"))
+        .await
+        .expect("キャラクターを引けること")
+        .expect("キャラクターが在ること");
+    let session = store
+        .find_session(aoi.id, 7)
+        .await
+        .expect("会話を引けること")
+        .expect("会話が在ること");
+    let page = store
+        .message_page(session.id, None, 10)
+        .await
+        .expect("移行の後も見せる口で読めること");
+    assert_eq!(
+        page.messages
+            .iter()
+            .map(|paged| (paged.message.id.get(), paged.marks.len()))
+            .collect::<Vec<_>>(),
+        vec![(11, 0), (12, 0)]
     );
     store.close().await;
 }

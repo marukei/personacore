@@ -987,6 +987,79 @@ async fn only_get_is_exposed_for_the_session_paths() {
     server.stop().await;
 }
 
+/// **印の口（ADR-0071 §決定3 / 作業単位 A-29a = marukei/personacore#100）は `POST` だけ。**
+///
+/// 上の見張り番（`only_get_is_exposed_for_the_session_paths`）の隣に置く。印の口は会話の口の下にあるが、
+/// **`message` を書かない**（印は別の表）。**1件の印・1件のメッセージを指すパスも生やさない** ——
+/// 生やせば `PUT` と `DELETE` が自然な形になり、会話の本文を消す道が表現できてしまう。
+#[tokio::test]
+async fn only_post_is_exposed_for_the_marks_path() {
+    let server = TestServer::start().await;
+    server.create_character("aoi", "葵").await;
+    let session = server.new_session("aoi").await;
+    server.turn(session, "こんにちは", "「やあ」").await;
+    let id = session.get();
+    let marks = format!("/admin/characters/aoi/sessions/{id}/marks");
+
+    let method_not_allowed = json!({
+        "error": {
+            "message": "このエンドポイントは指定されたメソッドを受け付けません",
+            "type": "invalid_request_error",
+        }
+    });
+    for method in [Method::GET, Method::PUT, Method::PATCH, Method::DELETE] {
+        let (status, body) = server
+            .send(
+                method.clone(),
+                &marks,
+                Some(&json!({"message_id": 2, "kind": "good", "marked": true})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{method} {marks}");
+        assert_eq!(body, method_not_allowed, "{method} {marks}");
+    }
+    // 対照: `POST` は口として在る（405 でも 404 でもない）。
+    let (status, body) = server
+        .send(
+            Method::POST,
+            &marks,
+            Some(&json!({"message_id": 2, "kind": "good", "marked": true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let not_found = json!({
+        "error": {
+            "message": "指定されたエンドポイントは存在しません",
+            "type": "invalid_request_error",
+        }
+    });
+    for path in [
+        format!("/admin/characters/aoi/sessions/{id}/marks/2"),
+        format!("/admin/characters/aoi/sessions/{id}/marks/good"),
+        format!("/admin/characters/aoi/sessions/{id}/messages/2/marks"),
+        "/admin/marks".to_owned(),
+    ] {
+        for method in [
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+        ] {
+            let (status, body) = server.send(method.clone(), &path, Some(&json!({}))).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+            assert_eq!(body, not_found, "{method} {path}");
+        }
+    }
+
+    // **会話は1件も減っていない**（印の口は `message` を書かない）。
+    let (_, body) = server.get(&messages_path("aoi", id, "")).await;
+    assert_eq!(body["total_messages"], json!(2));
+
+    server.stop().await;
+}
+
 /// **エラーの本文に DB のパスを載せない。**
 #[tokio::test]
 async fn error_bodies_never_mention_the_database_path() {

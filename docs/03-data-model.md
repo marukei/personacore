@@ -126,6 +126,28 @@ enum やスキーマで軸を固定すると、実験のたびにマイグレー
 > **スキーマ文字列に `AUTOINCREMENT` があることを見るテストにしないこと。**
 > 宣言はあるが効いていない状態を検出できない。実際に最大 id の行を消して採番を見る。
 
+### `message_mark` — 返答に利用者が付けた印（[ADR-0071](adr/0071-marks-the-user-puts-on-replies.md) §決定2）
+
+| 列 | 用途 |
+|---|---|
+| `message_id` | 印を付けた返答（`message.id`） |
+| `session_id` | その返答の会話。**`(message_id, session_id)` で `message(id, session_id)` を指す複合外部キー**（`summary` / `generated_image` と同じ縛り。ほかの会話の返答を指す行は入らない） |
+| `kind` | 印の種類の綴り（`refused` / `too_long` / `too_short` / `out_of_voice` / `unnatural_wording` / `confused_identity` / `good`。綴りの正は `domain::ReplyMarkKind`） |
+| `created_at` | 最初に付けた時刻（付け直しても変えない） |
+
+主キーは `(message_id, kind)`（同じ返答に同じ種類は1つだけ）。
+
+- **`message` を書き換えない。** 印は別の表に置き、印の操作は `message` の行も `session.updated_at` も変えない
+  （変えると、印を付けただけで「最新の会話」が入れ替わる / ADR-0004）。
+- **外したら行を消す。** 印は「いまどう思っているか」で、記憶・取り決めの「行を消さない」は当てない。
+- **返答と一緒に消える**（`ON DELETE CASCADE`）。キャラクターの完全な削除は `character` → `session` → `message` →
+  `message_mark` とカスケードする。**キャラクターの複製には写さない**（会話を写さないので、付く相手が無い）。
+- **`kind` の綴りを `CHECK` で縛らない**（SQLite は `CHECK` を後から変えられず、種類を足すたびに表を作り直すことになる）。
+  書く側は型（`ReplyMarkKind`）が確かめ、読む側は**知らない綴りの行をその印だけ飛ばして `warn`**（DB の値は載せない）。
+- **会話の組み立ては印を読まない**（本文のプロンプト・抽出・要約・性格の変化 / ADR-0071 §決定5）。読むのは会話を見せる口と、
+  印を付け外しする口だけ。
+- 索引 `message_mark_session_idx (session_id, message_id)`: 会話のページの印を1回で引く（返答ごとに引かない）。
+
 ### `memory` — 記憶
 
 | 列 | 用途 |

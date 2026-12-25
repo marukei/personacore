@@ -23,6 +23,7 @@ mod character;
 mod drift;
 mod memory;
 mod memory_repair;
+mod message_mark;
 mod migration_ledger;
 mod session;
 
@@ -320,6 +321,20 @@ pub enum StoreError {
     /// （作業単位 A-12c-1）。**何も書かれない。** `AgreementNotActive` と同じ立場の 409。
     #[error("その取り決めは提案中ではありません")]
     AgreementNotProposed,
+
+    /// **印を付けようとしたメッセージが、その会話に無い**（ADR-0071 §決定3 / 作業単位 A-29a）。**何も書かれない。**
+    ///
+    /// その番号の行がどこにも無いのと、ほかの会話（ほかのキャラクターの会話を含む）の行なのを分けない ——
+    /// どちらもこの会話からは見えない（`UnknownAgreement` と同じ畳み方）。**`UnknownSession` に相乗りさせない**
+    /// （会話は在る。指した番号がその会話に無い）。
+    #[error("メッセージが見つかりません")]
+    UnknownMessage,
+
+    /// **利用者の発言に印を付けようとした**（ADR-0071 §決定3 —— 印を付けられるのは返答だけ）。**何も書かれない。**
+    ///
+    /// **`UnknownMessage` に潰さない** —— 行はこの会話のもので、指す相手を取り違えている。
+    #[error("そのメッセージは返答ではありません")]
+    MessageNotAReply,
 
     /// 格納されていた値がドメインの不変条件を満たしていない。
     ///
