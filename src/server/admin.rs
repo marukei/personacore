@@ -50,7 +50,8 @@
 //! | `GET` | `/admin/characters/{handle}/memories` | **修復のための**記憶一覧（**壊れた行を指し示す**）。`?include=superseded` で**上書きされた記憶**も |
 //! | `POST` | `/admin/characters/{handle}/memories/{memory_id}/corrections` | 記憶の**訂正版で置き換える** |
 //! | `GET` | `/admin/characters/{handle}/sessions` | **会話の一覧**（作業単位 D-12c-1 / **読むだけ**。素の `aoi` が続ける順。総数と上限も返す） |
-//! | `GET` | `/admin/characters/{handle}/sessions/{session_id}/messages` | **1つの会話のメッセージ**（**読むだけ**。古い順のページを `?before=` で遡る。総数も返す） |
+//! | `GET` | `/admin/characters/{handle}/sessions/{session_id}/messages` | **1つの会話のメッセージ**（**読むだけ**。古い順のページを `?before=` で遡る。総数も返す。返答ごとに印も） |
+//! | `POST` | `/admin/characters/{handle}/sessions/{session_id}/marks` | **返答に印を付ける／外す**（ADR-0071 / **`message` を書かない**。繰り返して同じ結果） |
 //!
 //! **⚠ `/admin/` の下にもう1本ある。ここには無い。**
 //! `GET /admin/upstream`（**上流について観測できたこと** / ADR-0039 §決定4 / 作業単位 G-10）は
@@ -58,12 +59,17 @@
 //! 観測を保持している側と同じファイルに置いてある
 //! （**応答へ何を出すかの判断が、保持の判断と離れない**ようにするため）。
 //!
-//! 会話履歴（`GET .../sessions` と `.../sessions/{session_id}/messages`）にも**書き込みの口は無い。**
-//! 会話を書くのは本文処理（`/v1/chat/completions`）だけで、`session.updated_at` の押し上げと
+//! 会話履歴（`GET .../sessions` と `.../sessions/{session_id}/messages`）にも**会話を書く口は無い。**
+//! 会話（`session` / `message`）を書くのは本文処理（`/v1/chat/completions`）だけで、`session.updated_at` の押し上げと
 //! 不可分に行う（ADR-0004）。**1件のセッション・1件のメッセージを指すパス**
 //! （`.../sessions/{session_id}` / `.../messages/{message_id}`）**も生やしていない**——
 //! 生やせば `PUT` と `DELETE` が自然な形になり、**`message.raw_content` を消す道が表現できてしまう。**
 //! 見張り番は `tests/server_admin_sessions.rs::only_get_is_exposed_for_the_session_paths`。
+//!
+//! **返答の印の口（`POST .../sessions/{session_id}/marks` / ADR-0071 §決定3）はこれに反しない。**
+//! 書くのは別の表（`message_mark`）だけで、**`message` の行も `session.updated_at` も変えない。**
+//! どの返答かは本文の `message_id` で指し、**1件のメッセージ・1件の印を指すパスは生やさない**
+//! （`.../marks/{…}` も無い）。見張り番は同じファイルの `only_post_is_exposed_for_the_marks_path`。
 //!
 //! 変容の履歴（`GET .../drift`）に**書き込みの口は無い。** 票は追記のみ
 //! （ADR-0026 §決定3）で、書くのは本文処理だけである。
@@ -126,8 +132,9 @@ use crate::domain::{
     AxisTrialFailure, Character, CharacterAttribute, CharacterColumn, CharacterEntry,
     CharacterUpdate, DisplayName, DriftDelta, DriftModeSource, FieldUpdate, Handle, Memory,
     MemoryCategory, MemoryColumn, MemoryContent, MemoryEntry, MemoryId, MessageId, NewMemory,
-    OutputFormat, Persona, ResolvedDriftMode, ResponseLength, Role, StatAlloc, StatAxis,
-    StatDriftMode, StatScale, Subject, SupersededMemory, UnreadableCharacter, UnreadableMemory,
+    OutputFormat, Persona, ReplyMarkKind, ResolvedDriftMode, ResponseLength, Role, StatAlloc,
+    StatAxis, StatDriftMode, StatScale, Subject, SupersededMemory, UnreadableCharacter,
+    UnreadableMemory,
 };
 use crate::store::{
     AttributeRevision, AxisCandidate, CharacterSettings, DriftVoteRecord, DriftVoteTally,
@@ -454,6 +461,35 @@ pub(super) struct AdoptAgreementRequest {
 pub(super) struct EndAgreementRequest {
     #[schema(schema_with = agreement_ending_schema)]
     state: String,
+}
+
+/// 返答に印を**付ける／外す**要求（[ADR-0071](../../docs/adr/0071-marks-the-user-puts-on-replies.md) §決定3 /
+/// 作業単位 A-29a）。
+///
+/// **3つの欄はどれも必須**（`#[serde(default)]` を付けない —— `marked` を省いた依頼を「付ける」とも「外す」とも
+/// 読まない）。余分な欄は 400 `invalid_body`。`kind` の綴りが違えば 400 `mark_kind_unknown`。
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MarkReplyRequest {
+    /// 印を付ける返答の番号（会話を読む口の `id`）。
+    message_id: i64,
+    /// 印の種類。
+    #[schema(schema_with = reply_mark_kind_schema)]
+    kind: String,
+    /// `true` なら付け、`false` なら外す。どちらも繰り返して同じ結果。
+    marked: bool,
+}
+
+/// 印を付け外しした後の**その返答の印**（ADR-0071 §決定3）。表の順。
+#[derive(Debug, Serialize, ToSchema)]
+pub(super) struct ReplyMarksView {
+    /// どのキャラクターの会話か。
+    character: String,
+    session_id: i64,
+    message_id: i64,
+    /// いまその返答に付いている印（§決定1 の表の順）。
+    #[schema(schema_with = reply_mark_kinds_schema)]
+    marks: Vec<&'static str>,
 }
 
 /// 記憶の**訂正**の要求（ADR-0022 / 作業単位 14b）。
@@ -1672,16 +1708,26 @@ pub(super) struct MessageView {
     /// **読めない値も `null`**（`warn` を1行出す / §決定5）。
     #[schema(required = true)]
     origin: Option<ReplyOrigin>,
+    /// **利用者がその返答に付けた印**（[ADR-0071](../../docs/adr/0071-marks-the-user-puts-on-replies.md) §決定4 /
+    /// 作業単位 A-29a）。§決定1 の表の順。**利用者の発言と、印の無い返答は空の配列**（`null` にしない）。
+    /// 綴りは `ReplyMarkKind::label`。
+    #[schema(schema_with = reply_mark_kinds_schema)]
+    marks: Vec<&'static str>,
 }
 
 impl From<PagedMessage> for MessageView {
     fn from(paged: PagedMessage) -> Self {
-        let PagedMessage { message, origin } = paged;
+        let PagedMessage {
+            message,
+            origin,
+            marks,
+        } = paged;
         Self {
             id: message.id.get(),
             role: role_to_wire(message.role),
             // **読むのはこの口だけ**（会話を組み立てる経路は列を読まない / §決定5）。
             origin: ReplyOrigin::decode(message.id.get(), message.role, &origin),
+            marks: marks.into_iter().map(ReplyMarkKind::label).collect(),
             dialogue: message.dialogue,
             narration: message.narration,
             raw_content: message.raw_content,
@@ -2753,6 +2799,89 @@ pub(super) async fn list_session_messages(
     }))
 }
 
+/// `POST /admin/characters/{handle}/sessions/{session_id}/marks` — **返答に印を付ける／外す**
+/// （[ADR-0071](../../docs/adr/0071-marks-the-user-puts-on-replies.md) §決定3 / 作業単位 A-29a）。
+///
+/// **`message` を書かない**（印は別の表）。`session.updated_at` も押し上げない —— 印を付けても
+/// 「最新の会話」（ADR-0004）は入れ替わらない。**繰り返して同じ結果**（付け直しも、付いていない印を外すのも 200）。
+/// **しまったキャラクターの会話にも付けられる**（会話は読めるので、読んで気づいたことを残せる）。
+///
+/// | 拒否 | 応答 |
+/// |---|---|
+/// | 会話がそのキャラクターのものでない・無い | 404 `session_not_found` |
+/// | 番号がその会話のメッセージでない（ほかの会話・ほかのキャラクター・無い番号） | 404 `message_not_found` |
+/// | 利用者の発言を指した | 400 `message_not_a_reply` |
+/// | `kind` の綴りが違う | 400 `mark_kind_unknown` |
+/// | 欄の不足・余分・型違い | 400 `invalid_body` |
+///
+/// # 検証の順序
+///
+/// パス → **本文** → キャラクター → 会話 → 返答。**本文の検証は DB に触れる前**（`end_agreement` と同じ順序）。
+#[utoipa::path(
+    post,
+    path = "/admin/characters/{handle}/sessions/{session_id}/marks",
+    summary = "Put a mark on a reply or take it off",
+    tag = "sessions",
+    params(("handle" = String, Path), ("session_id" = i64, Path)),
+    request_body = MarkReplyRequest,
+    responses(
+        (status = 200, body = ReplyMarksView),
+        (status = "default", body = ErrorBody),
+    ),
+)]
+pub(super) async fn mark_reply(
+    State(state): State<AppState>,
+    path: Result<Path<(String, i64)>, PathRejection>,
+    // **`Json` は最後に置く**（本文を消費する抽出器は1つだけ、かつ末尾）。
+    body: Result<Json<MarkReplyRequest>, JsonRejection>,
+) -> Result<Json<ReplyMarksView>, ApiError> {
+    let (handle, raw_session_id) = path_handle_and_session_id(path)?;
+    let Json(request) =
+        body.map_err(|rejection| ApiError::from_json_rejection(rejection, ENDPOINT))?;
+    let kind = reply_mark_kind(&request.kind)?;
+
+    let character = find_character(&state, &handle).await?;
+    let session = state
+        .store()
+        .find_session(character.id, raw_session_id)
+        .await
+        .map_err(|err| internal(&err, "会話を取得できませんでした"))?
+        .ok_or_else(|| {
+            tracing::debug!(
+                character = %handle,
+                session_id = raw_session_id,
+                "そのキャラクターのものとして存在しないセッションに印を付けようとしました"
+            );
+            ApiError::session_not_found()
+        })?;
+
+    let marks = state
+        .store()
+        .mark_reply(session.id, request.message_id, kind, request.marked)
+        .await
+        .map_err(|err| match err {
+            StoreError::UnknownMessage => ApiError::message_not_found(),
+            StoreError::MessageNotAReply => ApiError::message_not_a_reply(),
+            other => internal(&other, "返答の印を書けませんでした"),
+        })?;
+    // **返答の本文を載せない**（番号と種類だけ）。
+    tracing::info!(
+        character = %handle,
+        session_id = session.id.get(),
+        message_id = request.message_id,
+        kind = kind.label(),
+        marked = request.marked,
+        "返答の印を書きました"
+    );
+
+    Ok(Json(ReplyMarksView {
+        character: handle.as_str().to_owned(),
+        session_id: session.id.get(),
+        message_id: request.message_id,
+        marks: marks.into_iter().map(ReplyMarkKind::label).collect(),
+    }))
+}
+
 /// 問い合わせを**カーソルと件数**にする（作業単位 D-12c-1）。**純粋関数。**
 ///
 /// | 値 | 結果 |
@@ -3145,6 +3274,15 @@ fn agreement_edits(request: AdoptAgreementRequest) -> Result<AgreementEdits, Api
     })
 }
 
+/// 要求の `kind` を印の種類にする（ADR-0071 §決定1・3）。**知らない綴りは 400 `mark_kind_unknown`**
+/// （`invalid_body` に潰さない —— 欄の形は正しく、綴りだけが違う。取り決めの `state` と同じ断り方）。
+fn reply_mark_kind(raw: &str) -> Result<ReplyMarkKind, ApiError> {
+    ReplyMarkKind::from_label(raw).ok_or_else(|| {
+        tracing::debug!("未知の印の種類が指定されました");
+        ApiError::invalid_mark_kind()
+    })
+}
+
 /// 終わらせる要求の `state` を終わらせ方にする。**`active` も知らない綴りも 400。**
 fn agreement_ending(raw: &str) -> Result<AgreementEnding, ApiError> {
     AgreementEnding::from_label(raw).ok_or_else(|| {
@@ -3296,6 +3434,15 @@ fn memory_columns_schema() -> Array {
 
 fn character_columns_schema() -> Array {
     openapi::closed_string_array(CharacterColumn::ALL.map(CharacterColumn::as_str))
+}
+
+/// 印の種類の綴り（**`ReplyMarkKind::label` を通す**。写しを作らない / ADR-0071 §決定1）。
+fn reply_mark_kind_schema() -> Object {
+    openapi::closed_string(ReplyMarkKind::ALL.map(ReplyMarkKind::label))
+}
+
+fn reply_mark_kinds_schema() -> Array {
+    openapi::closed_string_array(ReplyMarkKind::ALL.map(ReplyMarkKind::label))
 }
 
 /// 応答の組み立て。

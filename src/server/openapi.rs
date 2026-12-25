@@ -202,7 +202,13 @@ const STABILITY_EXTENSION: &str = "x-personacore-stability";
 /// （返答を何で作ったか —— プロファイルの名前・依頼したモデル・名乗った名前・起こした面の gguf のファイル名と拾った引数・
 /// その回に送った値。利用者の発言と、この版より前の返答と、読めない値は `null`）。応答の欄の追加だけなので小さい側。
 /// 既存の欄の意味は変えていない。
-pub const API_VERSION: &str = "1.14";
+///
+/// **`1.15`**（作業単位 A-29a / ADR-0071 §決定3・4）: 新しい口 `POST /admin/characters/{handle}/sessions/{session_id}/marks`
+/// （返答に印を付ける／外す。依頼は `message_id` / `kind` / `marked`、応答はその返答のいまの印）と、
+/// `GET …/messages` の1件（`MessageView`）の欄 `marks`（印の綴りの配列。表の順。利用者の発言と印の無い返答は空）。
+/// 新しい失敗 404 `message_not_found`、400 `message_not_a_reply` / `mark_kind_unknown`。口・応答の欄・失敗の追加だけなので
+/// 小さい側。**印は会話の組み立てに使わない**（上流へ送るものは変わらない / §決定5）。
+pub const API_VERSION: &str = "1.15";
 
 /// **ルータに届いた要求への全部の応答に付ける、API の版のヘッダの名前**
 /// （HTTP では大文字小文字を区別しない。仕様書の `headers` の鍵もこの綴り）。
@@ -321,6 +327,7 @@ impl ToSchema for OpenApiDocument {
         admin::correct_memory,
         admin::list_sessions,
         admin::list_session_messages,
+        admin::mark_reply,
         get_document,
     ),
     // **`item_schema` が指す先は `utoipa` が集めない**ので名指す
@@ -1300,10 +1307,11 @@ mod tests {
         let routes = routes_in(include_str!("mod.rs"));
         assert_eq!(
             routes.len(),
-            32,
+            33,
             "前提: 走査がルート表を読めていること（2026-09-30 は 22。作業単位 A-12a で取り決めの4つを足して 26、\
              A-12c-1 で提案の採否の2つを足して 28、B-66 で上流へいま照会する口を足して 29、\
-             F-12a で待ち受けのポートの2つを足して 31、A-25 で複製の口を足して 32 / 数えたのは走査の外）: {routes:?}"
+             F-12a で待ち受けのポートの2つを足して 31、A-25 で複製の口を足して 32、A-29a で返答の印の口を足して 33 / \
+             数えたのは走査の外）: {routes:?}"
         );
         assert_eq!(routes, documented_operations(&document()));
     }
@@ -1411,6 +1419,7 @@ mod tests {
             admin::__path_correct_memory,
             admin::__path_list_sessions,
             admin::__path_list_session_messages,
+            admin::__path_mark_reply,
             openapi::__path_get_document,
         );
         super::ChatCompletionEvent::schemas(&mut schemas);
@@ -1507,8 +1516,8 @@ mod tests {
         use super::super::upstreams::{FACE_KEYS, FACE_NAMES, ShapeReason};
         use crate::domain::{
             AgreementEnding, AgreementKeeper, AgreementKind, AgreementState, AxisCandidateState,
-            AxisTrialFailure, CharacterColumn, DriftDelta, DriftModeSource, MemoryColumn, Role,
-            StatDriftMode, Subject,
+            AxisTrialFailure, CharacterColumn, DriftDelta, DriftModeSource, MemoryColumn,
+            ReplyMarkKind, Role, StatDriftMode, Subject,
         };
         use crate::llm::{AnsweredBy, FinishReason};
         use crate::measured::ModelFace;
@@ -1608,6 +1617,22 @@ mod tests {
                 "MessageView",
                 "role",
                 set_of(some(Role::ALL.map(role_to_wire))),
+            ),
+            // **返答の印**（ADR-0071 §決定1 / 作業単位 A-29a）。綴りの正は domain の `label`。
+            (
+                "MessageView",
+                "marks",
+                set_of(some(ReplyMarkKind::ALL.map(ReplyMarkKind::label))),
+            ),
+            (
+                "MarkReplyRequest",
+                "kind",
+                set_of(some(ReplyMarkKind::ALL.map(ReplyMarkKind::label))),
+            ),
+            (
+                "ReplyMarksView",
+                "marks",
+                set_of(some(ReplyMarkKind::ALL.map(ReplyMarkKind::label))),
             ),
             (
                 "ChatCompletionView",
@@ -1756,6 +1781,20 @@ mod tests {
                 vec![json!("user"), json!("assistant")],
             ),
             ("DriftVoteView", "delta", vec![json!("up"), json!("down")]),
+            // **返答の印**（ADR-0071 §決定1。表の順）。
+            (
+                "MarkReplyRequest",
+                "kind",
+                vec![
+                    json!("refused"),
+                    json!("too_long"),
+                    json!("too_short"),
+                    json!("out_of_voice"),
+                    json!("unnatural_wording"),
+                    json!("confused_identity"),
+                    json!("good"),
+                ],
+            ),
             (
                 "AgreementView",
                 "keeper",
@@ -1951,6 +1990,8 @@ mod tests {
         ("ReplyOrigin", "profile"),
         // 拾った引数の値（ファイル名・強さの数・層の番号）。
         ("ReplyOriginAdapter", "values"),
+        // 返答の印（ADR-0071 / 作業単位 A-29a）。
+        ("ReplyMarksView", "character"),
         ("SaveRequest", "revision"),
         ("SessionListView", "character"),
         ("SessionSummaryView", "created_at"),

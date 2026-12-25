@@ -988,6 +988,40 @@ export interface MessageView {
    * **利用者の発言・この欄より前の返答・読めない値は `null`。** 画面はまだ読まない。
    */
   origin: ReplyOrigin | null;
+  /**
+   * **利用者がその返答に付けた印**（ADR-0071 §決定4 / 作業単位 A-29a / API `1.15`）。
+   * 表の順。**利用者の発言と印の無い返答は空の配列。** 画面はまだ読まない（A-29b）。
+   */
+  marks: ReplyMarkKind[];
+}
+
+/**
+ * **印の種類**（`admin.rs` の `MarkReplyRequest.kind` / `domain::ReplyMarkKind` の綴り / ADR-0071 §決定1）。
+ * 並びは表の順。
+ */
+export type ReplyMarkKind =
+  | "refused"
+  | "too_long"
+  | "too_short"
+  | "out_of_voice"
+  | "unnatural_wording"
+  | "confused_identity"
+  | "good";
+
+/** 印を付ける／外す要求（`admin.rs` の `MarkReplyRequest`）。3つの欄はどれも必須。 */
+export interface MarkReplyRequest {
+  message_id: number;
+  kind: ReplyMarkKind;
+  /** `true` で付け、`false` で外す。 */
+  marked: boolean;
+}
+
+/** 付け外しした後のその返答の印（`admin.rs` の `ReplyMarksView`）。 */
+export interface ReplyMarksView {
+  character: string;
+  session_id: number;
+  message_id: number;
+  marks: ReplyMarkKind[];
 }
 
 /**
@@ -2194,6 +2228,27 @@ export function listSessionMessages(
   return getJson<MessagePageView>(
     `/admin/characters/${encodeURIComponent(handle)}/sessions/${sessionId}/messages${query}`,
     signal,
+  );
+}
+
+/**
+ * `POST /admin/characters/{handle}/sessions/{session_id}/marks` — **返答に印を付ける／外す**
+ * （ADR-0071 §決定3 / 作業単位 A-29a / API `1.15`）。
+ *
+ * **会話は書かない**（印は別の表。メッセージも「最新の会話」も変わらない）。繰り返して同じ結果。
+ * 上の「会話を書く・消す関数を生やさない」はこれに反しない。
+ *
+ * `sessionId` / `body.message_id` は**サーバが返した id**。**`handle` は必ずエスケープする。**
+ */
+export function markReply(
+  handle: string,
+  sessionId: number,
+  body: MarkReplyRequest,
+): Promise<ReplyMarksView> {
+  return sendJson<ReplyMarksView>(
+    "POST",
+    `/admin/characters/${encodeURIComponent(handle)}/sessions/${sessionId}/marks`,
+    body,
   );
 }
 

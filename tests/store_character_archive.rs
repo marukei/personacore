@@ -910,6 +910,21 @@ async fn populate(store: &Store, character: CharacterId, tag: &str) {
         .execute(pool)
         .await
         .expect("generated_image");
+    // **返答の印**（ADR-0071 §決定2 / 作業単位 A-29a）。印は返答にだけ付くので、返答の行を1つ足して付ける。
+    let reply: i64 = sqlx::query_scalar(
+        "INSERT INTO message (session_id, role, raw_content) VALUES (?, 'assistant', ?) RETURNING id",
+    )
+    .bind(session)
+    .bind(format!("「やあ」{tag}"))
+    .fetch_one(pool)
+    .await
+    .expect("message（返答）");
+    exec("INSERT INTO message_mark (message_id, session_id, kind) VALUES (?, ?, 'good')")
+        .bind(reply)
+        .bind(session)
+        .execute(pool)
+        .await
+        .expect("message_mark");
     exec("INSERT INTO stat_drift_vote (character_id, session_id, axis, delta) VALUES (?, ?, ?, 'up')")
         .bind(id)
         .bind(session)
@@ -987,7 +1002,7 @@ async fn populate(store: &Store, character: CharacterId, tag: &str) {
 ///
 /// 表の名前はバインドできないので、**文字列を連結せずリテラルの SQL を並べる。**
 /// キャラクターを直接指さない表は、指す表を辿って数える（会話・候補を経由する）。
-const OWNED_ROWS: [(&str, &str); 18] = [
+const OWNED_ROWS: [(&str, &str); 19] = [
     (
         "agreement_transition",
         "SELECT count(*) FROM agreement_transition \
@@ -1024,6 +1039,12 @@ const OWNED_ROWS: [(&str, &str); 18] = [
         "message",
         "SELECT count(*) FROM message \
          JOIN session ON session.id = message.session_id WHERE session.character_id = ?",
+    ),
+    // **返答の印は、キャラクターの完全な削除で会話と一緒に消える**（ADR-0071 §決定2 / 作業単位 A-29a）。
+    (
+        "message_mark",
+        "SELECT count(*) FROM message_mark \
+         JOIN session ON session.id = message_mark.session_id WHERE session.character_id = ?",
     ),
     (
         "session",
@@ -1069,7 +1090,7 @@ const OWNED_ROWS: [(&str, &str); 18] = [
 ];
 
 /// 表全体の行数（`(表, 文)`。[`OWNED_ROWS`] と同じ表・同じ順）。
-const TOTAL_ROWS: [(&str, &str); 18] = [
+const TOTAL_ROWS: [(&str, &str); 19] = [
     (
         "agreement_transition",
         "SELECT count(*) FROM agreement_transition",
@@ -1094,6 +1115,7 @@ const TOTAL_ROWS: [(&str, &str); 18] = [
     ("generated_image", "SELECT count(*) FROM generated_image"),
     ("memory", "SELECT count(*) FROM memory"),
     ("message", "SELECT count(*) FROM message"),
+    ("message_mark", "SELECT count(*) FROM message_mark"),
     ("session", "SELECT count(*) FROM session"),
     ("stat_alloc", "SELECT count(*) FROM stat_alloc"),
     (

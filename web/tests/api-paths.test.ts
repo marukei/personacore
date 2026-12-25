@@ -36,6 +36,7 @@ import {
   listMemories,
   listSessionMessages,
   listSessions,
+  markReply,
   rejectAgreement,
   replaceAttributes,
   replaceStats,
@@ -188,6 +189,17 @@ describe("会話履歴の2本（作業単位 D-12c-2）", () => {
     await listSessionMessages(HOSTILE, 41, 7);
     expect(urls).toHaveLength(1);
     expectContained(urls[0] as string, "/sessions/41/messages?before=7");
+  });
+
+  /** **返答の印**（作業単位 A-29a = marukei/personacore#100）。書く口なので、ほかのキャラクターに付かないように。 */
+  it("返答の印を付ける口の識別子を符号化する", async () => {
+    await markReply(HOSTILE, 41, {
+      message_id: 12,
+      kind: "good",
+      marked: true,
+    });
+    expect(urls).toHaveLength(1);
+    expectContained(urls[0] as string, "/sessions/41/marks");
   });
 });
 

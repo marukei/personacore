@@ -201,7 +201,7 @@ itself. It is served with `--no-ui` too, because it is part of the API, not of t
 carries the API version:
 
 ```
-x-personacore-api-version: 1.14
+x-personacore-api-version: 1.15
 ```
 
 That includes errors, 404 and 405 responses, the event stream and `/openapi.json`.
@@ -418,7 +418,7 @@ conversations and memories:
    stats, attributes, promises and rules are kept, and the admin routes (conversation
    history, memories, stats, attributes, promises and rules, drift) still answer for it,
    including the ones that write (replacing stats or attributes, correcting a memory,
-   writing or ending a promise or rule). A chat turn that was already past
+   writing or ending a promise or rule, marking a reply). A chat turn that was already past
    this check when the character was archived is still stored. `{"archived": false}`
    restores it. `null` or leaving the field out keeps the current state. The handle stays
    in use while the character is archived, so creating another character with the same
@@ -592,8 +592,11 @@ the whole character (see [Archiving and deleting characters](#archiving-and-dele
 |---|---|
 | `GET /admin/characters/{handle}/sessions` | List the newest conversations of a character. The first entry is the one that plain `<handle>` continues |
 | `GET /admin/characters/{handle}/sessions/{session_id}/messages` | Read one page of a conversation |
+| `POST /admin/characters/{handle}/sessions/{session_id}/marks` | Put a mark on a reply, or take one off |
 
-History is read-only; conversations are written only by chat turns.
+Conversations are written only by chat turns: there is no route that writes, edits or
+deletes a message. Marks (see [Marks on replies](#marks-on-replies)) are kept apart from the
+messages and do not change them.
 The list of conversations returns only the newest ones, up to a fixed limit, and says how
 many there are in total (`total_sessions`); there is no paging, so older conversations
 cannot be listed through the API (a known conversation id can still be read).
@@ -630,6 +633,62 @@ Messages are paged: the response says which `limit` it used and whether older me
 exist (`has_older`). To read further back, pass `?before=<id>` with the id of the oldest
 message you already have. You may pass `?limit=` up to a maximum; a larger value is
 rejected with 400 rather than silently cut.
+
+### Marks on replies
+
+You can put marks on the character's replies to note what you thought of them, for example
+to compare models or settings later. There are seven kinds, always listed in this order:
+
+| `kind` | Meaning |
+|---|---|
+| `refused` | The reply refused |
+| `too_long` | Too long |
+| `too_short` | Too short |
+| `out_of_voice` | Not in the character's voice |
+| `unnatural_wording` | The wording is unnatural |
+| `confused_identity` | The character mixed itself up with the user |
+| `good` | A good reply, worth keeping as an example |
+
+A reply can carry several marks at once. There is no free-text note.
+
+To put a mark on, or take it off, send:
+
+```
+POST /admin/characters/{handle}/sessions/{session_id}/marks
+{"message_id": 12, "kind": "refused", "marked": true}
+```
+
+All three fields are required. `marked: true` puts the mark on and `marked: false` takes it
+off. **Sending the same request again gives the same result**: putting on a mark that is
+already there, or taking off one that is not there, still succeeds and changes nothing (the
+time a mark was first put on is kept). The response is the reply's marks after the change:
+
+```json
+{"character": "aoi", "session_id": 3, "message_id": 12, "marks": ["refused", "too_long"]}
+```
+
+`message_id` is the `id` of a message in that conversation, as returned when reading it.
+Each message read from `GET …/messages` carries `marks`: an array of the kinds put on that
+reply, in the order of the table above. It is an empty array for the user's messages and for
+replies without marks. Marks can be put on the conversations of archived characters too.
+
+**Marks do not affect the conversation.** Nothing personacore sends to the upstream reads
+them: not the chat prompt, not memory extraction, not summaries, not personality drift.
+Putting a mark on does not change which conversation is the newest, and does not change the
+message. Marks are deleted together with the conversation when the character is deleted,
+and are not copied when the character is copied.
+
+| Refusal | Response |
+|---|---|
+| The conversation is not this character's, or does not exist | 404 `session_not_found` |
+| `message_id` is not a message of that conversation (another conversation's, another character's, or no message) | 404 `message_not_found` |
+| `message_id` is one of the user's messages | 400 `message_not_a_reply` |
+| `kind` is not one of the seven kinds | 400 `mark_kind_unknown` |
+| A field is missing, of the wrong type, or not known | 400 `invalid_body` |
+
+A future version may add kinds. If the database holds a kind this version does not know (for
+example after opening it with an older personacore), that mark is left out of `marks` and the
+rest of the conversation reads as usual.
 
 ## Upstream inference servers
 
@@ -984,7 +1043,7 @@ header.
 
 ## Versioning and compatibility
 
-The current API version is `1.14`.
+The current API version is `1.15`.
 
 The API version is kept separately from the application version and is stated in the
 OpenAPI document (`info.version`) and in the `X-Personacore-Api-Version` header. The
@@ -1020,6 +1079,14 @@ segment (such as `v1`) into the paths under `/admin`.
   working; requests that reached personacore some other way (for example through another
   host name) may start to be refused within `1.x`. The `Host` / `Origin` checks were added
   this way.
+
+Changes in `1.15` (from `1.14`): a new route,
+`POST /admin/characters/{handle}/sessions/{session_id}/marks`, that puts a mark on a reply or
+takes it off, and a new field, `marks`, on each message in
+`GET /admin/characters/{handle}/sessions/{session_id}/messages` (see
+[Marks on replies](#marks-on-replies)). The new refusals are 404 `message_not_found` and
+400 `message_not_a_reply` / `mark_kind_unknown`. Marks do not change what is sent to the
+upstream. No other field changed.
 
 Changes in `1.14` (from `1.13`): each message in
 `GET /admin/characters/{handle}/sessions/{session_id}/messages` has a new field, `origin`,

@@ -2465,7 +2465,7 @@ fn router(state: AppState, port: host_guard::ListeningPort) -> Router {
         // 会話そのものは DB に残っていたのに、**読む入口が1本も無かった**
         // （画面から過去の文章を遡る方法が無かった）。
         //
-        // **書き込みの口を足さない。** 会話を書くのは本文処理だけで、
+        // **会話（`session` / `message`）を書く口を足さない。** 会話を書くのは本文処理だけで、
         // `session.updated_at` の押し上げと不可分に行う（ADR-0004）。
         // **1件のセッション・1件のメッセージを指すパスも生やさない**——生やせば
         // `PUT` と `DELETE` が自然な形になり、`message.raw_content` を消す道が表現できてしまう。
@@ -2477,6 +2477,17 @@ fn router(state: AppState, port: host_guard::ListeningPort) -> Router {
         .route(
             "/admin/characters/{handle}/sessions/{session_id}/messages",
             get(admin::list_session_messages),
+        )
+        // **返答の印を付ける・外す口**（ADR-0071 §決定3 / 作業単位 A-29a = marukei/personacore#100）。
+        //
+        // 上の「会話を書く口を足さない」に反しない —— 書くのは別の表（`message_mark`）だけで、
+        // **`message` の行も `session.updated_at` も変えない**（「最新の会話」が入れ替わらない）。
+        // どの返答かは本文の `message_id` で指す。**1件のメッセージ・1件の印を指すパスは生やさない**
+        // （`.../marks/{…}` も `.../messages/{message_id}/marks` も無い）。
+        // 見張り番は `tests/server_admin_sessions.rs::only_post_is_exposed_for_the_marks_path`。
+        .route(
+            "/admin/characters/{handle}/sessions/{session_id}/marks",
+            post(admin::mark_reply),
         )
         // **API の仕様書を配る口**（ADR-0047 §② P-2b）。**`--no-ui` でも配る**——画面ではなく
         // API の一部。**この口自身も仕様書に載っている**（ルート表との突き合わせの対象のまま）。
