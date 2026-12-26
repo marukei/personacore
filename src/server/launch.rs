@@ -74,6 +74,14 @@
 //! >
 //! > **数は作業単位 F-4b-2 の報告にある**（ここへ写さない）。
 //!
+//! # 強制終了の備え（[ADR-0072](../../docs/adr/0072-the-upstream-dies-with-personacore.md) / 作業単位 B-90）
+//!
+//! **[`Supervisor::stop`] も `kill_on_drop` も、personacore 自身が走らせる。** タスクマネージャー・
+//! `taskkill /F`・異常終了では、どちらも走らない。**Windows では、起こした直後に子をジョブオブジェクトへ入れる**
+//! （[`spawn_one`] → `super::upstream_job`）。personacore がどう終わっても、OS がジョブの中の子を止める。
+//! **止めて待つ処理は今までどおりここが持つ**——ジョブは終了を待たないので、上の表のどちらの代わりにもならない。
+//! **子がさらに起こしたプロセスはジョブの外に出す**（ADR-0072 §決定2。常駐サービスを止めない ADR-0069 §決定4 のため）。
+//!
 //! # 待ち方は ADR-0035（**固定の秒数で殺さない**）
 //!
 //! **経過は `info` で定期的に報告し、[`LOAD_CEILING`] を超えたら `warn` で
@@ -1032,7 +1040,7 @@ fn spawn_one(launch: &ProfileLaunch, log_dir: &Path) -> Result<StartedUpstream, 
         "上流を起こします"
     );
 
-    let child = command.spawn().map_err(|source| {
+    let mut child = command.spawn().map_err(|source| {
         LaunchError::Spawn(SpawnFailure {
             command: spec.command().to_owned(),
             source,
@@ -1040,6 +1048,10 @@ fn spawn_one(launch: &ProfileLaunch, log_dir: &Path) -> Result<StartedUpstream, 
     })?;
     // **PID はここで控える。** 載るのを待つ前（ADR-0042 §決定2）。
     let pid = child.id();
+    // **起こした直後にジョブへ入れる**（Windows だけ / ADR-0072 §決定1）。
+    // **強制終了で `Supervisor::stop` が走らなかったときの備え**で、止めて待つ処理の代わりではない（§決定3）。
+    // **入れられなくても起動は続ける**（`warn` を1本 / §決定4）。
+    super::upstream_job::contain_or_warn(&mut child, &label, pid);
     tracing::info!(
         upstream_face = %label,
         upstream_pid = ?pid,

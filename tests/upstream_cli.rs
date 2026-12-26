@@ -18,6 +18,10 @@
 //! （レビュー2周目が実測 / 2026-09-19）。**「残存 0」は、その秒数を待ってから数えたときの主張である。**
 //! 走行の直後に数えて「1本残っている＝壊れている」と読まないこと。
 //!
+//! > **Windows では ADR-0072（作業単位 B-90）から、起こした子はジョブに入り、personacore の強制終了で OS が止める**
+//! > （見張り番はこのファイルの末尾の `upstream_job` の節）。**それでも上限（`--pc-exit-after`）は外さない** ——
+//! > Windows 以外と、ジョブを使えなかったとき（その節の最後の腕が差し込む）は、上の段落のとおり残る。
+//!
 //! > **⚠ それは「正しい実装のとき」の話である**（レビュー是正8 / 2026-09-19）。
 //! > **変異検査で、この約束は破れる** —— 例えば gguf の実在確認を落とす変異は、
 //! > **起こさないはずの腕が偽物を起こす**（レビュアーが実際に `llama.exe` を 4 本残した）。
@@ -3695,4 +3699,696 @@ fn a_free_port_starts_without_the_port_in_use_message() {
         !stderr.contains(PORT_IN_USE_COPY),
         "塞いでいないポートで、使用中と言った\n{stderr}"
     );
+}
+
+// ----------------------------------------------------------------------
+// 強制終了でも、起こした上流を残さない（ADR-0072 / 作業単位 B-90 = marukei/personacore#105）
+// ----------------------------------------------------------------------
+
+/// **personacore を強制終了したら、起こした上流も終わる**（Windows だけ / ADR-0072 §決定1・2・4）。
+///
+/// | 腕 | 主張 | 赤にした変異（作業単位 B-90 で測ったもの） |
+/// |---|---|---|
+/// | [`killing_the_executable_takes_the_upstreams_it_started_with_it`] | **起こした2つの子が、personacore の強制終了で終わる** | 割り当てを外す・呼び出しを消す・`KILL_ON_JOB_CLOSE` を外す・ハンドルを継がせる（2つ目の子が掴む）・ジョブをすぐ閉じる |
+/// | [`a_process_the_upstream_started_outlives_the_executable`] | **子が起こした孫は残る** | `SILENT_BREAKAWAY_OK` を外す・`BREAKAWAY_OK` に替える（ほかに、前提の「子が終わる」で割り当てを外す等も赤） |
+/// | [`killing_the_executable_inside_another_job_still_takes_the_upstream_with_it`] | **personacore が別のジョブの中に居ても、子は終わる** | 割り当てを外す・呼び出しを消す・`KILL_ON_JOB_CLOSE` を外す・ハンドルを継がせる・ジョブをすぐ閉じる |
+/// | [`an_upstream_that_cannot_be_put_in_the_job_still_starts_and_says_so`] | **入れられなくても上流は起き、`warn` が出る** | 呼び出しを消す・失敗を起動の失敗にする・`warn` を外す・「先に終わっていた」を常に真にする・差し込みの継ぎ目を外す |
+/// | [`a_process_that_fails_the_image_check_is_left_alone`] | **見張る側が、取り違えた相手を止めない** | 照合の前に止める型を作る |
+///
+/// # 見張り方
+///
+/// * **PID は偽物が自分で書く**（`--pc-pid`。改行で書き終わりを示す）。**その PID で handle を開き、テストの終わりまで持つ**
+///   ——持っている間は、同じ PID が別のプロセスに使い回されない。
+/// * **止める権限のある handle は、照合が済んでから開く**（[`Watched::try_open`]）。照合は止める権限の無い handle で行い、
+///   その handle を開いたまま開き直す（開いている間は PID が使い回されないので、開き直しで別のプロセスを掴まない）。
+/// * **「消えた」の前に「生きていた」を見る**（handle が合図していない・ポートに繋がる）。
+/// * **消えたことは handle の合図で見て、ポートが閉じたことも見る。**
+/// * **personacore だけを止める**（[`std::process::Child::kill`]。`taskkill /T` は使わない
+///   ——木ごと止めると、ジョブが無くても子が終わる）。
+///
+/// # 後始末
+///
+/// * **偽物は、待ち受けの行を読んだ直後**（外側のジョブの腕は、起こす `POST` が返った直後）**に [`Watched`] へ入れる。**
+///   以後は失敗しても panic しても、`Drop` が handle で止める。孫は `ready` の後に入れる（最初の接続で起きるため）。
+/// * **それより前に落ちた場合と、テストのプロセスごと落ちた場合は、自分で終わる上限まで残りうる** ——
+///   偽物は [`JOB_FAKE_LIFETIME_SECONDS`]（`--pc-exit-after`）、孫は [`GRANDCHILD_LINGER_SECONDS`]（`--pc-grandchild-linger`）。
+///   ただし偽物は、ジョブが効いていれば personacore と一緒に終わる。
+/// * 孫の標準入出力は `null`（`tests/support/fake_llama.rs` の `spawn_grandchild`）。
+///
+/// # 何を守っていないか
+///
+/// * **起こしてからジョブに入れるまでの短い間に personacore が落ちる形**は作れない（ADR-0072 §結果）。
+/// * **本物の `llama-server` と常駐サービスは使っていない。** 偽物の孫が常駐サービスの代わりである。
+#[cfg(windows)]
+mod upstream_job {
+    use super::*;
+
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::time::Instant;
+
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
+        WaitForSingleObject,
+    };
+
+    /// **この節の偽物が自分で終わるまでの秒数。** `ready` を待つ上限（30 秒）と、強制終了で終わるのを待つ
+    /// 上限（[`DEATH_LIMIT`]）を足したより長くする——**自分で終わったのを「ジョブが止めた」と読まない**ため
+    /// （[`assert_ends_after_the_kill`] が、偽物を起こす前からの経過で確かめる）。
+    const JOB_FAKE_LIFETIME_SECONDS: u64 = 90;
+
+    /// **孫が居る秒数**（`--pc-grandchild-linger`）。孫は `ready` の後に起き、強制終了の後に子が終わる
+    /// （ふつうは1秒もかからない）のを待ってから見るので、この長さで足りる。**足りなかった回は、
+    /// 孫が先に終わっているので赤になる**（緑にはならない）。
+    const GRANDCHILD_LINGER_SECONDS: u64 = 30;
+
+    /// **自分で終わる時刻との間に取る余白。**
+    const SELF_EXIT_MARGIN: Duration = Duration::from_secs(10);
+
+    /// **強制終了の後、偽物が終わるのを待つ上限。** ふつうは1秒もかからない。
+    const DEATH_LIMIT: Duration = Duration::from_secs(15);
+
+    /// **ジョブに入れる処理を失敗させる、テスト用のビルドだけが読む環境変数**
+    /// （`src/server/upstream_job.rs` の `ENV_TEST_FAIL_UPSTREAM_JOB`）。**写しである。**
+    const ENV_TEST_FAIL_UPSTREAM_JOB: &str = "PERSONACORE_TEST_FAIL_UPSTREAM_JOB";
+
+    /// **ジョブに入れられなかったときの `warn` の本文**（`src/server/upstream_job.rs` の `UNJOBBED_WARNING`）。
+    /// **写しである。** 文面が変わったら、在ることを見る腕が赤になる（空振りの向きは安全側）。
+    const UNJOBBED_WARNING: &str = "起こした上流をジョブに入れられませんでした。personacore を強制終了すると、この上流は残ります";
+
+    /// **PID で見張るプロセス。`Drop` で必ず止める。**
+    ///
+    /// **handle を持ち続ける**ので、PID の使い回しで別のプロセスを止めることは無い。
+    struct Watched {
+        handle: OwnedHandle,
+        pid: u32,
+        what: String,
+    }
+
+    /// **`pid_file` に PID が書き終わるのを上限つきで待つ。**
+    ///
+    /// **改行で終わった中身だけを読む**（偽物は `"<pid>\n"` を1回で書く）——書きかけの数字を別の PID と読まない。
+    fn read_pid(pid_file: &Path, what: &str) -> u32 {
+        for _ in 0..MAX_WAITS {
+            if let Some(pid) = std::fs::read_to_string(pid_file).ok().and_then(|text| {
+                text.strip_suffix('\n')
+                    .and_then(|digits| digits.parse::<u32>().ok())
+            }) {
+                return pid;
+            }
+            std::thread::sleep(WAIT_STEP);
+        }
+        panic!("{what} の PID が {MAX_WAITS} 回待っても書き終わらなかった")
+    }
+
+    /// **その PID を、その権限で開く。** 失敗は理由の文で返す。
+    fn open_process(pid: u32, access: u32, what: &str) -> Result<OwnedHandle, String> {
+        // SAFETY: 引数は数値だけで、ポインタを渡さない。戻り値は失敗なら null の handle で、
+        // 下で null を確かめてから所有する。
+        let raw = unsafe { OpenProcess(access, 0, pid) };
+        if raw.is_null() {
+            return Err(format!(
+                "{what}（pid {pid}）を開けなかった: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: `raw` は直前の `OpenProcess` が返した null でない handle で、
+        // ほかの誰も持っていない（このテストだけが開いた）。所有権を `OwnedHandle` へ移す。
+        Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+    }
+
+    /// **開いた handle の実行ファイルの置き場所。**
+    fn image_of(handle: &OwnedHandle) -> Result<PathBuf, String> {
+        let mut buffer = vec![0_u16; 1024];
+        let mut length = u32::try_from(buffer.len()).expect("長さが u32 に収まること");
+        // SAFETY: `buffer` は `length` 個の `u16` を持つ、この関数の中で生きている配列。
+        // API は `length` まで書き、書いた数を `length` に返す。handle は呼び出し側が生かしている。
+        let ok = unsafe {
+            QueryFullProcessImageNameW(
+                handle.as_raw_handle(),
+                PROCESS_NAME_WIN32,
+                buffer.as_mut_ptr(),
+                &raw mut length,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "置き場所を読めなかった: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let written = usize::try_from(length).expect("長さが usize に収まること");
+        Ok(PathBuf::from(String::from_utf16_lossy(&buffer[..written])))
+    }
+
+    /// **`image` を実行ファイルに持つプロセスか**（どちらも正規化して比べる）。
+    fn is_image(handle: &OwnedHandle, image: &Path) -> Result<(), String> {
+        let actual = image_of(handle)?;
+        let expected = std::fs::canonicalize(image).map_err(|err| err.to_string())?;
+        let actual_canonical = std::fs::canonicalize(&actual).map_err(|err| err.to_string())?;
+        if actual_canonical == expected {
+            Ok(())
+        } else {
+            Err(format!("置いた偽物ではない: {}", actual.display()))
+        }
+    }
+
+    impl Watched {
+        /// **`pid_file` に PID が書き終わるのを待ち、その PID を見張る。** 照合に落ちたら panic する。
+        fn open(pid_file: &Path, image: &Path, what: &str) -> Self {
+            let pid = read_pid(pid_file, what);
+            Self::try_open(pid, image, what).unwrap_or_else(|why| panic!("{why}"))
+        }
+
+        /// **その PID を見張る。実行ファイルが `image` でなければ、止めずに `Err` を返す。**
+        ///
+        /// **照合は止める権限の無い handle で行い、止める型は照合が済んでから作る。**
+        /// 止める権限の handle は、照合の handle を開いたまま開き直す——
+        /// 照合の handle が開いている間は PID が使い回されないので、開き直しで別のプロセスを掴まない。
+        fn try_open(pid: u32, image: &Path, what: &str) -> Result<Self, String> {
+            let checked = open_process(
+                pid,
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                what,
+            )?;
+            is_image(&checked, image).map_err(|why| format!("{what}（pid {pid}）: {why}"))?;
+            let handle = open_process(
+                pid,
+                PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                what,
+            )?;
+            drop(checked);
+            Ok(Self {
+                handle,
+                pid,
+                what: what.to_owned(),
+            })
+        }
+
+        /// **いま生きているか**（待たない）。
+        fn is_alive(&self) -> bool {
+            self.wait(Duration::ZERO) == WAIT_TIMEOUT
+        }
+
+        /// **上限つきで終わるのを待つ。** 終わっていれば終了コード、上限までに終わらなければ `None`。
+        fn exit_code_within(&self, limit: Duration) -> Option<u32> {
+            if self.wait(limit) != WAIT_OBJECT_0 {
+                return None;
+            }
+            let mut code = 0_u32;
+            // SAFETY: `code` はこの関数の中で生きている `u32`。handle は `self` が持っている。
+            let ok = unsafe { GetExitCodeProcess(self.handle.as_raw_handle(), &raw mut code) };
+            Some(if ok == 0 { u32::MAX } else { code })
+        }
+
+        fn wait(&self, limit: Duration) -> u32 {
+            let millis = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX - 1);
+            // SAFETY: handle は `self` が持っている。待つだけで、何も書かない。
+            unsafe { WaitForSingleObject(self.handle.as_raw_handle(), millis) }
+        }
+    }
+
+    impl Drop for Watched {
+        /// **生きていれば止め、終わるのを少し待つ。** 失敗しても panic しない（巻き戻し中に呼ばれうる）。
+        fn drop(&mut self) {
+            if self.is_alive() {
+                // SAFETY: handle は `self` が持っていて、`PROCESS_TERMINATE` で開いてある。
+                // 止めるのはこの handle のプロセスだけ（名前で探さない）。
+                let _ = unsafe { TerminateProcess(self.handle.as_raw_handle(), 1) };
+                let _ = self.wait(Duration::from_secs(5));
+            }
+        }
+    }
+
+    /// **テストの側で作る、外側のジョブ。** 落とすと中のプロセスを OS が止める（後始末を兼ねる）。
+    struct OuterJob(OwnedHandle);
+
+    impl OuterJob {
+        fn new() -> Self {
+            // SAFETY: どちらの引数も null（既定のセキュリティ・名前なし）。戻り値は下で null を確かめる。
+            let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            assert!(
+                !raw.is_null(),
+                "外側のジョブを作れなかった: {}",
+                std::io::Error::last_os_error()
+            );
+            // SAFETY: `raw` は直前に作った null でない handle で、ほかの誰も持っていない。
+            let job = Self(unsafe { OwnedHandle::from_raw_handle(raw) });
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: `info` はこの関数の中で生きている、型どおりの構造体で、長さはその大きさ。
+            let ok = unsafe {
+                SetInformationJobObject(
+                    job.0.as_raw_handle(),
+                    JobObjectExtendedLimitInformation,
+                    (&raw const info).cast(),
+                    u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
+                        .expect("大きさが u32 に収まること"),
+                )
+            };
+            assert_ne!(
+                ok,
+                0,
+                "外側のジョブを設定できなかった: {}",
+                std::io::Error::last_os_error()
+            );
+            job
+        }
+
+        fn assign(&self, process: &impl AsRawHandle) {
+            // SAFETY: どちらの handle も呼び出し側が生かしている。
+            let ok = unsafe {
+                AssignProcessToJobObject(self.0.as_raw_handle(), process.as_raw_handle())
+            };
+            assert_ne!(
+                ok,
+                0,
+                "外側のジョブに入れられなかった: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+
+        /// **そのプロセスがこのジョブ（か、その中に入れ子にしたジョブ）に居るか。**
+        fn holds(&self, process: &impl AsRawHandle) -> bool {
+            let mut result = 0;
+            // SAFETY: どちらの handle も呼び出し側が生かしている。`result` はこの関数の中で生きている。
+            let ok = unsafe {
+                IsProcessInJob(
+                    process.as_raw_handle(),
+                    self.0.as_raw_handle(),
+                    &raw mut result,
+                )
+            };
+            assert_ne!(
+                ok,
+                0,
+                "ジョブに居るかを問えなかった: {}",
+                std::io::Error::last_os_error()
+            );
+            result != 0
+        }
+    }
+
+    /// `Watched` を `AsRawHandle` として渡す（[`OuterJob::holds`] 用）。
+    impl AsRawHandle for Watched {
+        fn as_raw_handle(&self) -> std::os::windows::io::RawHandle {
+            self.handle.as_raw_handle()
+        }
+    }
+
+    /// **テストが起こした std の子を、`Drop` で止める**（照合の腕の囮の後始末）。
+    struct ChildGuard(std::process::Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// **照合に落ちた相手を、見張る側が止めない**（後始末の型が取り違えた相手を止めない）。
+    ///
+    /// * **囮はこのテストが起こした子**（置いた偽物を、待ち受けずに居るだけの形で起こす）。
+    ///   **違う実行ファイルの名前**（このテストの exe）を期待して開かせ、照合を落とす。
+    /// * **対照:** 同じ囮を正しい名前で開いて落とすと、囮は止まる——
+    ///   **「`Drop` がそもそも止めない」で緑にならない。**
+    #[test]
+    fn a_process_that_fails_the_image_check_is_left_alone() {
+        let dir = tempfile::tempdir().expect("一時ディレクトリを作れること");
+        let bin_dir = fake_llama_dir(dir.path());
+        let image = fake_image(&bin_dir);
+        let decoy = std::process::Command::new(&image)
+            .args(["--pc-linger", &GRANDCHILD_LINGER_SECONDS.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("囮を起こせること");
+        let mut decoy = ChildGuard(decoy);
+        let pid = decoy.0.id();
+        let wrong = std::env::current_exe().expect("このテストの置き場所を読めること");
+
+        let refused = Watched::try_open(pid, &wrong, "囮");
+        assert!(refused.is_err(), "違う実行ファイルなのに照合を通った");
+        drop(refused);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            decoy.0.try_wait().expect("囮の状態を読めること").is_none(),
+            "照合に落ちた相手（pid {pid}）を止めた"
+        );
+
+        // **対照:** 正しい名前なら見張れて、落とすと止める。
+        let watched = Watched::try_open(pid, &image, "囮").expect("正しい名前なら照合を通ること");
+        drop(watched);
+        let mut ended = false;
+        for _ in 0..MAX_WAITS {
+            if decoy.0.try_wait().expect("囮の状態を読めること").is_some() {
+                ended = true;
+                break;
+            }
+            std::thread::sleep(WAIT_STEP);
+        }
+        assert!(ended, "前提: 見張りを落とすと囮が止まること");
+    }
+
+    /// **置いた偽物の実行ファイル**（[`fake_llama_dir`] が置く名前）。
+    fn fake_image(bin_dir: &Path) -> PathBuf {
+        bin_dir.join(format!("llama{}", std::env::consts::EXE_SUFFIX))
+    }
+
+    /// **その面の記述**（自分の PID を書き、上限つきで待ち受ける偽物）。`extra` は引数の後ろに足す。
+    fn face(port: u16, gguf: &Path, pid_file: &Path, extra: &[&Path]) -> serde_json::Value {
+        let mut args = vec![
+            serde_json::json!("--pc-pid"),
+            serde_json::json!(pid_file),
+            serde_json::json!("--pc-exit-after"),
+            serde_json::json!(JOB_FAKE_LIFETIME_SECONDS.to_string()),
+        ];
+        if let [grandchild] = extra {
+            args.push(serde_json::json!("--pc-grandchild"));
+            args.push(serde_json::json!(grandchild));
+            args.push(serde_json::json!("--pc-grandchild-linger"));
+            args.push(serde_json::json!(GRANDCHILD_LINGER_SECONDS.to_string()));
+        }
+        serde_json::json!({
+            "endpoint": format!("http://127.0.0.1:{port}"),
+            "model": "planted-job-model-id",
+            "gguf": gguf,
+            "args": args,
+        })
+    }
+
+    /// **2つの面を別々の子で起こすプロファイル**（`planted`）。戻り値は `(プロファイル, [main, sub] の (PID のファイル, ポート))`。
+    fn two_face_profile(dir: &Path) -> (PathBuf, [(PathBuf, u16); 2]) {
+        let main_port = free_port();
+        let mut sub_port = free_port();
+        while sub_port == main_port {
+            sub_port = free_port();
+        }
+        let main_pid = dir.join("main.pid");
+        let sub_pid = dir.join("sub.pid");
+        let main_gguf = fake_gguf(dir, "planted-job-main.gguf");
+        let sub_gguf = fake_gguf(dir, "planted-job-sub.gguf");
+        let profile = write_profile(
+            dir,
+            &serde_json::json!({
+                "planted": {
+                    "main": face(main_port, &main_gguf, &main_pid, &[]),
+                    "sub": face(sub_port, &sub_gguf, &sub_pid, &[]),
+                }
+            })
+            .to_string(),
+        );
+        (profile, [(main_pid, main_port), (sub_pid, sub_port)])
+    }
+
+    /// **そのポートに繋がるか**（上限つき）。
+    fn port_answers(port: u16) -> bool {
+        std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            Duration::from_secs(2),
+        )
+        .is_ok()
+    }
+
+    /// **personacore だけを強制終了し、終わったことを確かめる**（`taskkill /T` は使わない）。
+    fn kill_only_the_executable(started: &mut Started) {
+        started
+            .running
+            .0
+            .kill()
+            .expect("personacore を強制終了できること");
+        let status = started.running.wait_for_exit("強制終了した personacore");
+        assert!(
+            !status.success(),
+            "強制終了したのに 0 で終わった（{status:?}）"
+        );
+    }
+
+    /// **強制終了の後、上限内で終わったことを見る。**（「生きていた」は、呼ぶ側が強制終了の前に見る。）
+    ///
+    /// `before_launch` は**偽物を起こすより前**に取った時刻。偽物が自分で終わるのは、早くても
+    /// `before_launch` ＋ [`JOB_FAKE_LIFETIME_SECONDS`] なので、それより前に終わったなら自分で終わったのではない。
+    /// **見張り始めた時刻から測らないこと** —— 起きてから見張るまで遅れたぶん、自分で終わる時刻を遅く見積もる。
+    fn assert_ends_after_the_kill(fake: &Watched, port: u16, before_launch: Instant) {
+        let code = fake.exit_code_within(DEATH_LIMIT);
+        assert!(
+            code.is_some(),
+            "{}（pid {}）が、personacore の強制終了から {DEATH_LIMIT:?} たっても生きている",
+            fake.what,
+            fake.pid
+        );
+        assert!(
+            before_launch.elapsed() + SELF_EXIT_MARGIN
+                < Duration::from_secs(JOB_FAKE_LIFETIME_SECONDS),
+            "{} が終わったのは、自分で終わる時刻に近すぎる（ジョブが止めたとは言えない）",
+            fake.what
+        );
+        assert!(
+            !port_answers(port),
+            "{}（pid {}）は終わったのに、ポート {port} がまだ答える",
+            fake.what,
+            fake.pid
+        );
+    }
+
+    /// **起こした2つの子が、personacore の強制終了で終わる**（ADR-0072 §決定1）。
+    ///
+    /// **2つにしてある**のは、**ジョブのハンドルを子に継がせる変異**を見るため ——
+    /// ジョブは最初の子を起こした後に作るので、継がせても最初の子は持たない。
+    /// **2つ目の子が持つと、ジョブが閉じず、どちらも残る。**
+    #[test]
+    fn killing_the_executable_takes_the_upstreams_it_started_with_it() {
+        let dir = tempfile::tempdir().expect("一時ディレクトリを作れること");
+        let bin_dir = fake_llama_dir(dir.path());
+        let (profile, faces) = two_face_profile(dir.path());
+
+        let before_launch = Instant::now();
+        let mut started = spawn(dir.path(), &bin_dir, Some(&profile), "0", "planted");
+        let port = started.listening_port();
+        // **`ready` を待つ前に見張り始める**（待つ間に落ちても、偽物を止める）。
+        let fakes = watch_both(&faces, &bin_dir);
+        wait_for_launch_state(&mut started, port, "main", "ready");
+        wait_for_launch_state(&mut started, port, "sub", "ready");
+
+        // **先に「生きていた」を見る**（消えたことを、最初から居なかったことと取り違えない）。
+        for (fake, upstream_port) in &fakes {
+            assert!(
+                fake.is_alive(),
+                "{} が強制終了の前に終わっている",
+                fake.what
+            );
+            assert!(
+                port_answers(*upstream_port),
+                "{} のポート {upstream_port} に強制終了の前から繋がらない",
+                fake.what
+            );
+        }
+
+        kill_only_the_executable(&mut started);
+        for (fake, upstream_port) in &fakes {
+            assert_ends_after_the_kill(fake, *upstream_port, before_launch);
+        }
+    }
+
+    /// **2つの面の偽物を見張る**（[`two_face_profile`] の PID のファイルから）。
+    fn watch_both(faces: &[(PathBuf, u16); 2], bin_dir: &Path) -> Vec<(Watched, u16)> {
+        faces
+            .iter()
+            .zip(["main の偽物", "sub の偽物"])
+            .map(|((pid_file, upstream_port), what)| {
+                (
+                    Watched::open(pid_file, &fake_image(bin_dir), what),
+                    *upstream_port,
+                )
+            })
+            .collect()
+    }
+
+    /// **子が起こした孫は、personacore の強制終了の後も残る**（ADR-0072 §決定2 / ADR-0069 §決定4）。
+    ///
+    /// **子が終わったことを先に見る**——ジョブが閉じていないのに「孫が残った」と読まない。
+    #[test]
+    fn a_process_the_upstream_started_outlives_the_executable() {
+        let dir = tempfile::tempdir().expect("一時ディレクトリを作れること");
+        let bin_dir = fake_llama_dir(dir.path());
+        let upstream_port = free_port();
+        let pid_file = dir.path().join("main.pid");
+        let grandchild_pid_file = dir.path().join("grandchild.pid");
+        let gguf = fake_gguf(dir.path(), "planted-job-main.gguf");
+        let profile = write_profile(
+            dir.path(),
+            &serde_json::json!({
+                "planted": { "main": face(upstream_port, &gguf, &pid_file, &[&grandchild_pid_file]) }
+            })
+            .to_string(),
+        );
+
+        let before_launch = Instant::now();
+        let mut started = spawn(dir.path(), &bin_dir, Some(&profile), "0", "planted");
+        let port = started.listening_port();
+        let image = fake_image(&bin_dir);
+        let fake = Watched::open(&pid_file, &image, "main の偽物");
+        wait_for_launch_state(&mut started, port, "main", "ready");
+
+        // **孫は、偽物が最初の接続を受けたときに起きる**（`ready` の後なら起きている）。
+        let grandchild = Watched::open(&grandchild_pid_file, &image, "偽物の孫");
+        assert!(fake.is_alive(), "偽物が強制終了の前に終わっている");
+        assert!(grandchild.is_alive(), "孫が強制終了の前に終わっている");
+
+        kill_only_the_executable(&mut started);
+        assert_ends_after_the_kill(&fake, upstream_port, before_launch);
+        // **子が終わった後も、孫は生きている。** 少し待ってからもう一度見る。
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(
+            grandchild.is_alive(),
+            "子が起こしたプロセス（pid {}）が、personacore の強制終了の後に居ない\
+             （起きてから {GRANDCHILD_LINGER_SECONDS} 秒を過ぎていたなら、止められたのではなく自分で終わっている）",
+            grandchild.pid
+        );
+    }
+
+    /// **personacore が別のジョブの中に居ても、強制終了で子は終わる**（ADR-0072 §決定1）。
+    ///
+    /// * **外側のジョブはテストが作り、personacore を起こした直後に入れる。**
+    ///   **上流は、その後に同じ名前の `POST` で起こす**——起動時に起こすと、入れる前に起こした子が外に居うる。
+    /// * **2つ起こす。** 2つ目の子は、既に中身のあるジョブへ入る（入れ子の中で空でないジョブに入る形）。
+    /// * **外側のジョブはテストの終わりまで開けておく**——外側が閉じて止まったのを、内側が止めたと読まない。
+    #[test]
+    fn killing_the_executable_inside_another_job_still_takes_the_upstream_with_it() {
+        let dir = tempfile::tempdir().expect("一時ディレクトリを作れること");
+        let bin_dir = fake_llama_dir(dir.path());
+        let (profile, faces) = two_face_profile(dir.path());
+        let profile_value = profile.display().to_string();
+
+        let outer = OuterJob::new();
+        let mut started = spawn_with(
+            dir.path(),
+            &bin_dir,
+            None,
+            "0",
+            "unused",
+            &[("PERSONACORE_UPSTREAMS", &profile_value)],
+        );
+        outer.assign(&started.running.0);
+        assert!(
+            outer.holds(&started.running.0),
+            "前提: personacore が外側のジョブに居ること"
+        );
+        let port = started.listening_port();
+
+        let before_launch = Instant::now();
+        let (status, body) = call(
+            port,
+            reqwest::Method::POST,
+            "/admin/upstream/profile",
+            Some(serde_json::json!({ "name": "planted" })),
+        );
+        assert_eq!(status, 200, "同じ名前で起こせること: {body}");
+        let fakes = watch_both(&faces, &bin_dir);
+        wait_for_launch_state(&mut started, port, "main", "ready");
+        wait_for_launch_state(&mut started, port, "sub", "ready");
+
+        for (fake, upstream_port) in &fakes {
+            assert!(
+                fake.is_alive(),
+                "{} が強制終了の前に終わっている",
+                fake.what
+            );
+            assert!(port_answers(*upstream_port), "{} に繋がらない", fake.what);
+            assert!(
+                outer.holds(fake),
+                "前提: {} も外側のジョブの中に居ること",
+                fake.what
+            );
+        }
+
+        kill_only_the_executable(&mut started);
+        for (fake, upstream_port) in &fakes {
+            assert_ends_after_the_kill(fake, *upstream_port, before_launch);
+        }
+        drop(outer);
+    }
+
+    /// **ジョブに入れられなくても上流は起き、`warn` が1本出る**（ADR-0072 §決定4）。
+    ///
+    /// **失敗は、テスト用のビルドだけが読む環境変数で差し込む**（[`ENV_TEST_FAIL_UPSTREAM_JOB`]）。
+    /// **本番の経路（差し込まない）は、上の3本が通る。**
+    ///
+    /// * **`warn` の同じ行が、その面と PID を言い、置き場所（gguf・PID のファイル）を言わない。**
+    /// * **言ったとおり、強制終了の後も上流は残る**（後始末は [`Watched`] が止める）。
+    #[test]
+    fn an_upstream_that_cannot_be_put_in_the_job_still_starts_and_says_so() {
+        let dir = tempfile::tempdir().expect("一時ディレクトリを作れること");
+        let bin_dir = fake_llama_dir(dir.path());
+        let upstream_port = free_port();
+        let pid_file = dir.path().join("main.pid");
+        let gguf = fake_gguf(dir.path(), "planted-job-main.gguf");
+        let profile = write_profile(
+            dir.path(),
+            &serde_json::json!({ "planted": { "main": face(upstream_port, &gguf, &pid_file, &[]) } })
+                .to_string(),
+        );
+
+        let mut started = spawn_with(
+            dir.path(),
+            &bin_dir,
+            Some(&profile),
+            "0",
+            "planted",
+            &[(ENV_TEST_FAIL_UPSTREAM_JOB, "1")],
+        );
+        let (port, early) = started.listening_port_keeping_lines();
+        // **`ready` を待つ前に見張り始める**——この腕の偽物はジョブの外に居るので、
+        // personacore が落ちても一緒には終わらない。止めるのは見張りだけである。
+        let fake = Watched::open(&pid_file, &fake_image(&bin_dir), "main の偽物");
+        wait_for_launch_state(&mut started, port, "main", "ready");
+
+        let lines: Vec<String> = early
+            .into_iter()
+            .chain(started.collect_lines())
+            .map(|line| strip_ansi(&line))
+            .collect();
+        let warned: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.contains(UNJOBBED_WARNING))
+            .collect();
+        assert_eq!(
+            warned.len(),
+            1,
+            "ジョブに入れられなかったことを1本の行で言っていない\n{}",
+            lines.join("\n")
+        );
+        let line = warned[0];
+        assert!(line.contains(" WARN "), "warn で言っていない: {line}");
+        // **`sub` を省いたプロファイルなので、1つの子が両方の面を担う**（ADR-0039 §決定1）。
+        assert!(
+            has_field(line, "upstream_face=main+sub"),
+            "どの面の上流かを同じ行で言っていない: {line}"
+        );
+        assert!(
+            has_field(line, &format!("upstream_pid=Some({})", fake.pid)),
+            "どの子かを同じ行で言っていない（pid {}）: {line}",
+            fake.pid
+        );
+        let dir_text = dir.path().display().to_string();
+        assert!(
+            !line.contains(&dir_text) && !line.contains("planted-job-main.gguf"),
+            "置き場所をログに載せている: {line}"
+        );
+
+        // **言ったとおり、強制終了の後も残る**（備えが無いことを正直に言っている）。
+        kill_only_the_executable(&mut started);
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(
+            fake.is_alive(),
+            "ジョブに入れられなかったと言ったのに、強制終了で上流が止まった"
+        );
+    }
 }

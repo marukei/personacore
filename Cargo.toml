@@ -98,6 +98,16 @@ utoipa = { version = "=6.0.0", features = ["chrono"] }
 utoipa-gen = "=6.0.1"
 uuid = { version = "1.24.0", features = ["v4", "serde"] }
 
+# **Windows だけの直接依存**（ADR-0072 / 作業単位 B-90 = marukei/personacore#105）。
+#
+# 起こした上流をジョブオブジェクトに入れる（`src/server/upstream_job.rs`）。**関数と構造体を手で写さない**
+# —— `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` の配置を手書きすると、間違えてもコンパイルが通る。
+# **版は tokio などが既に引いている 0.61.2 と同じ**（Cargo.lock の版も配る表示の集合も増えない。
+# 配る表示には 0.61.2 が既に載っている）。フィーチャは使う4つだけ。
+# ライセンスは `MIT OR Apache-2.0`。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
 [dev-dependencies]
 # 自分自身への dev-dependency。統合テスト（tests/）のビルド時にだけ `testing` が有効になり、
 # `Store::pool` などのテスト専用 API が見えるようになる。

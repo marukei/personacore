@@ -255,8 +255,21 @@ Copy-Item ./scripts/upstreams.sample.json ./scripts/upstreams.json
 personacore が停止するとき（Ctrl+C を含む）、**自分が控えた子だけ**を止めて終了を待つ。
 **利用者が別に立てた上流には触らない**（名前で探す経路がそもそも無い）。
 
-**⚠ personacore を強制終了した場合は、この後始末が走らない。**
-そのときは起こした `llama` が残るので、自分で止めること（`F-9` から変わっていない）。
+**⚠ personacore を強制終了した場合（タスクマネージャー・`taskkill /F`・異常終了）は、この後始末が走らない。**
+**Windows では、それでも起こした子は残らない** —— 起こした子をジョブオブジェクトに入れてあり、
+personacore が終わると OS がその子を止める（[ADR-0072](../docs/adr/0072-the-upstream-dies-with-personacore.md)）。
+止まるのを待たないので、VRAM が空くまで少しかかることがある。
+
+次の場合は残るので、自分で止めること:
+
+- Windows 以外の OS
+- `command` がラッパー（`.bat` など）で、本体をさらに起こす形（本体が残る）
+- ジョブを使えなかったとき（上流を起こしたときのログに「起こした上流をジョブに入れられませんでした」の `warn` が出る。
+  起動時だけでなく、画面や `POST /admin/upstream/profile` で切り替えて起こしたときも同じ）
+- 子を起こしてからジョブに入れるまでの短い間に、personacore が落ちたとき
+
+**子がさらに起こしたプロセス（`llama serve` の常駐サービスなど）は、強制終了でもふつうの停止でも止めない**
+（[ADR-0069](../docs/adr/0069-launch-llama-server-directly.md) §決定4）。
 
 **personacore を走らせたままの上流の差し替えは、上流モデルの画面か `POST /admin/upstream/profile` で行う**
 （[ADR-0042 §決定4](../docs/adr/0042-the-executable-owns-the-upstream-it-starts.md) / 作業単位 `F-4b-2`）。
@@ -412,12 +425,14 @@ personacore.exe --upstream qwen-official
 | **覚えた名前で起きた実行ファイルは起こさずに待ち、`--upstream` で起きた実行ファイルは起こす**（対） | `tests/upstream_cli.rs::an_upstream_flag_is_remembered_for_the_next_bare_start` |
 | **旗と置き場所が実行ファイルへ届き、プロファイルが環境変数に勝つ** | `tests/upstream_cli.rs::the_named_profile_reaches_the_executable_and_wins_over_the_environment` |
 | **知らない名前・無いファイル・無い gguf で起動が止まる** | 同 `an_unknown_profile_name_stops_the_executable` ほか2本 |
+| **Windows で personacore だけを強制終了すると、起こした子も終わる。子が起こしたプロセスは残る**（ADR-0072） | 同 `upstream_job::killing_the_executable_takes_the_upstreams_it_started_with_it` ほか3本（別のジョブの中で起こした形・ジョブを使えない形を含む） |
 | **プロファイルの検証規則そのもの**（面・鍵・ループバック・`~`・同じポート） | `tests/upstream_profiles.rs`（17 本） |
 
 **⚠ `tests/upstream_cli.rs` は生きた偽物を残さない。**
 テストから実行ファイルへ送れるのは `kill` だけで、**それでは `serve` が返らず、
 起こした子が孤児として残る**（2026-09-18 に実測 —— `cargo test` の出力を掴んだまま、
-読み手が返らなくなった）。**一生を見る腕は `tests/upstream_launch.rs` にある**
+読み手が返らなくなった。Windows では ADR-0072 以降、強制終了でも OS が子を止める。
+それでも偽物には自分で終わる上限を付けたままにしてある）。**一生を見る腕は `tests/upstream_launch.rs` にある**
 （`App::run_with_upstreams` を直に呼ぶので、止める合図を送れる）。
 
 **⚠ 確かめていないもの** ——**本物の `llama serve` へ渡している引数が正しいこと**と

@@ -39,6 +39,15 @@
 //! | `--pc-exit-after <秒>` | 待ち受けたまま、その秒数で**自分で終了する**（実行ファイル経由の腕が `kill` しか送れないので、**生きた偽物に上限を付ける**） |
 //! | `--pc-loading <秒>` | 起きてからその秒数のあいだ、**どの綴りにも 503 を返す**（「載せている最中」の腕 / 作業単位 B-51）。返すたびに標準出力へ `LOADING_LINE` を1行書く |
 //! | `--pc-chat <本文>` | `/v1/chat/completions` に**その本文で答える**（ストリーミングでない形だけ / 作業単位 A-28）。無ければ 404 |
+//! | `--pc-pid <path>` | 起きたらすぐ、**自分の PID と改行**をそのファイルに書く（作業単位 B-90 = marukei/personacore#105。テストが PID でこの偽物を見張り、後始末で止める。改行は書き終わりの印） |
+//! | `--pc-grandchild <path>` | **最初の接続を受けたときに**、自分の写しを**孫**として1つ起こす。孫は `--pc-pid <path>` で PID を書き、待ち受けずに `--pc-grandchild-linger` の秒数（無ければ [`DEFAULT_LINGER_SECONDS`]）だけ居て終わる（作業単位 B-90。子が起こしたプロセスがジョブの外に出ることを見る腕） |
+//! | `--pc-grandchild-linger <秒>` | 孫が居る秒数（`--pc-grandchild` と組で使う） |
+//! | `--pc-linger <秒>` | **待ち受けずに**、その秒数だけ居て終わる（孫の腕が使う。置かれた名前と形の照合より先に効く） |
+//!
+//! **⚠ 孫を最初の接続で起こすのは、personacore が子をジョブに入れた後に起こすため**
+//! （ADR-0072 §決定2）。起きた直後に起こすと、ジョブに入れる前に起こした孫は、
+//! 設定に関係なくジョブの外に居る —— `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK` を外す変異が観測できない。
+//! **personacore が接続するのは、起こした関数が子をジョブに入れて返った後**（載るのを待つ番人）。
 //!
 //! **⚠ `--host` にワイルドカード（`0.0.0.0` / `::` 等）が1つでもあれば、待ち受けずに終わる**
 //! （終了コード 97 / 作業単位 F-4b-2）。**変異検査で personacore の検証を外しても、
@@ -74,6 +83,7 @@ const CTX_FLAG: &str = "--pc-ctx";
 ///
 /// **実行ファイルを起こすテストは、強制終了しかできない**ので、
 /// **そのままだと偽物が孤児として残る**（`tests/upstream_cli.rs` の doc）。
+/// **Windows ではジョブが止める**（ADR-0072）が、Windows 以外とジョブを使えないときのために、この上限は外さない。
 /// **自分から終わる腕を用意しておけば、起こす経路を通しても残さずに済む。**
 const EXIT_AFTER_FLAG: &str = "--pc-exit-after";
 /// **載せている最中を演じる腕**（作業単位 B-51）。
@@ -93,6 +103,21 @@ const CHAT_FLAG: &str = "--pc-chat";
 /// ——書かれていなければ、「WARN が出ない」は 503 を一度も受けていないだけでも成立する。
 const LOADING_LINE: &str = "fake llama: 載せている最中なので 503 を返しました";
 
+/// **自分の PID を書く腕**（作業単位 B-90）。
+const PID_FLAG: &str = "--pc-pid";
+
+/// **最初の接続で孫を起こす腕**（作業単位 B-90）。値は孫が PID を書くファイル。
+const GRANDCHILD_FLAG: &str = "--pc-grandchild";
+
+/// **待ち受けずに居るだけの腕**（孫が使う / 作業単位 B-90）。
+const LINGER_FLAG: &str = "--pc-linger";
+
+/// **孫が居る秒数**（作業単位 B-90）。無ければ [`DEFAULT_LINGER_SECONDS`]。
+const GRANDCHILD_LINGER_FLAG: &str = "--pc-grandchild-linger";
+
+/// **孫が居る秒数の既定**（`--pc-grandchild-linger` が無いとき）。**生きた孫を残さないための上限。**
+const DEFAULT_LINGER_SECONDS: u64 = 30;
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -106,6 +131,18 @@ fn main() {
     // **起きた印は、いちばん先に付ける。** 即終了の腕でも残る。
     if let Some(path) = value_of(TOUCH_FLAG) {
         let _ = std::fs::write(&path, args.join(" "));
+    }
+
+    // **PID も先に書く**（作業単位 B-90）。見張る側は、この PID で開いた handle を持ち続ける。
+    // **末尾に改行を付けて1回で書く。** 読む側は改行で終わった中身だけを読む（書きかけの数字を読まない）。
+    if let Some(path) = value_of(PID_FLAG) {
+        let _ = std::fs::write(&path, format!("{}\n", std::process::id()));
+    }
+
+    // **居るだけの腕（孫）は、形の照合より先に帰る**——孫は `serve` を受け取らない。
+    if let Some(seconds) = value_of(LINGER_FLAG).and_then(|raw| raw.parse::<u64>().ok()) {
+        std::thread::sleep(std::time::Duration::from_secs(seconds));
+        std::process::exit(0);
     }
 
     // **置かれた名前と、受け取った形が合わなければ、待ち受けずに帰る**（作業単位 A-27）。
@@ -168,9 +205,18 @@ fn main() {
     };
     println!("fake llama: {host}:{port} で待ち受けます（{model}）");
 
+    // **孫を起こす腕は、最初の接続で1回だけ起こす**（モジュールの doc の ⚠）。
+    let mut grandchild_pid_file = value_of(GRANDCHILD_FLAG);
+    let linger_seconds = value_of(GRANDCHILD_LINGER_FLAG)
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_LINGER_SECONDS);
+
     // **1本ずつ受ける。** 起動時の照会は直列なので、これで足りる。
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
+        if let Some(pid_file) = grandchild_pid_file.take() {
+            spawn_grandchild(&pid_file, linger_seconds);
+        }
         let mut reader = BufReader::new(match stream.try_clone() {
             Ok(clone) => clone,
             Err(_) => continue,
@@ -249,6 +295,27 @@ fn main() {
         };
         let _ = stream.write_all(response.as_bytes());
         let _ = stream.flush();
+    }
+}
+
+/// **自分の写しを孫として起こす**（作業単位 B-90）。**終わりは待たない**（孫は自分で終わる）。
+///
+/// **標準入出力は全部 `null`**——テストの出力のパイプを、孫の標準出力として掴ませない。
+fn spawn_grandchild(pid_file: &str, linger_seconds: u64) {
+    let Ok(exe) = std::env::current_exe() else {
+        eprintln!("fake llama: 自分の置き場所を読めないので、孫を起こせません");
+        return;
+    };
+    match std::process::Command::new(exe)
+        .args([PID_FLAG, pid_file])
+        .args([LINGER_FLAG, &linger_seconds.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(child) => println!("fake llama: 孫を起こしました（pid {}）", child.id()),
+        Err(err) => eprintln!("fake llama: 孫を起こせません（{err}）"),
     }
 }
 
