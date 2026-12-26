@@ -67,6 +67,7 @@ mod switch;
 mod telemetry;
 mod turn;
 mod upstream;
+mod upstream_job;
 mod upstreams;
 mod usage;
 mod web;
