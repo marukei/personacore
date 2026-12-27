@@ -16,7 +16,7 @@
 //! **使い始めた種類の意味は変えない**（§決定1）。変えると前に付けた印と比べられなくなる。
 //! 種類は後から足してよい（足したら仕様書の `enum` に値が増える —— API の版の小さい側）。
 
-/// **印の種類**（ADR-0071 §決定1。7種類の閉じた一覧）。
+/// **印の種類**（ADR-0071 §決定1 の7種類に、ADR-0073 §決定1 の `empty_reply` を足した8種類の閉じた一覧）。
 ///
 /// **宣言の順 = 表の順 = 応答の並び。** 並べ替えないこと（`Ord` を derive している）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -35,11 +35,16 @@ pub enum ReplyMarkKind {
     ConfusedIdentity,
     /// 良い（残したい返答の見本）。
     Good,
+    /// 空だった（[ADR-0073](../../docs/adr/0073-when-a-reply-stays-empty.md) §決定1 / 作業単位 A-30 で足した。一覧の最後）。
+    ///
+    /// 機械の判定では空にならない返答（`「」` だけ・一言だけで中身が無い）も、読んだ人が空と思えば付けられる。
+    /// 空でない返答に付けることも止めない。
+    EmptyReply,
 }
 
 impl ReplyMarkKind {
     /// すべての値（**表の順**）。綴りの照合・網羅の走査・仕様書の `enum` に使う。
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Refused,
         Self::TooLong,
         Self::TooShort,
@@ -47,6 +52,7 @@ impl ReplyMarkKind {
         Self::UnnaturalWording,
         Self::ConfusedIdentity,
         Self::Good,
+        Self::EmptyReply,
     ];
 
     /// **保存と依頼・応答の綴り。** 綴りの正はここ。
@@ -60,6 +66,7 @@ impl ReplyMarkKind {
             Self::UnnaturalWording => "unnatural_wording",
             Self::ConfusedIdentity => "confused_identity",
             Self::Good => "good",
+            Self::EmptyReply => "empty_reply",
         }
     }
 
@@ -87,6 +94,7 @@ mod tests {
                 "unnatural_wording",
                 "confused_identity",
                 "good",
+                "empty_reply",
             ]
         );
     }
@@ -101,6 +109,7 @@ mod tests {
 
         let mut shuffled = vec![
             ReplyMarkKind::Good,
+            ReplyMarkKind::EmptyReply,
             ReplyMarkKind::TooShort,
             ReplyMarkKind::Refused,
             ReplyMarkKind::ConfusedIdentity,
@@ -127,6 +136,9 @@ mod tests {
             "TOO_LONG",
             "praised",
             "assistant",
+            "empty",
+            "Empty_Reply",
+            "empty-reply",
         ] {
             assert_eq!(ReplyMarkKind::from_label(raw), None, "{raw:?}");
         }

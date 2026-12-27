@@ -511,6 +511,8 @@ async fn both_paths_put_the_origin_on_the_reply_row_and_leave_the_user_row_null(
         assert_eq!(sent["reasoning_effort"], "none", "{path}");
         assert!(sent["max_tokens"].is_u64(), "{path}: 返答の上限: {sent}");
         assert_eq!(sent["end_token_bias"], Value::Null, "{path}");
+        // **引き直さなかった回も 0 と書く**（ADR-0073 §決定2。1 以上の腕は `tests/server_empty_retry.rs`）。
+        assert_eq!(origin["empty_retries"], json!(0), "{path}: {origin}");
     }
     // **送った値と突き合わせる**（残した値を、上流に届いた依頼の側から押さえる）。
     let sent_bodies = body_requests(&server).await;

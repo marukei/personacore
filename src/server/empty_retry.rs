@@ -49,7 +49,9 @@ pub(super) const RETRY_FAILED_LINE: &str =
 pub(super) const FINISH_MISSING_LINE: &str = "上流が finish_reason を返さないまま応答を終えました";
 
 /// **引き直しの最大回数**（1回目と合わせて最大3回 / ADR-0059 追記（2026-11-13）の決定1）。つまみにしない。
-const MAX_RETRIES: u8 = 2;
+///
+/// 返答の出どころの `empty_retries` を読むときの上限もこれ（`reply_origin` / ADR-0073 §決定2）。
+pub(super) const MAX_RETRIES: u8 = 2;
 
 /// **上限（`length`）で切れた回があるターンの、引き直しの最大回数**（同 決定1）。
 const MAX_RETRIES_AFTER_LENGTH: u8 = 1;

@@ -985,7 +985,7 @@ export interface MessageView {
   created_at: string;
   /**
    * **返答を何で作ったか**（ADR-0070 / 作業単位 A-28 = marukei/personacore#98 / API `1.14`）。
-   * **利用者の発言・この欄より前の返答・読めない値は `null`。** 画面はまだ読まない。
+   * **利用者の発言・この欄より前の返答・読めない値は `null`。** 画面が読むのは `empty_retries` だけ（作業単位 A-30）。
    */
   origin: ReplyOrigin | null;
   /**
@@ -1007,7 +1007,9 @@ export type ReplyMarkKind =
   | "out_of_voice"
   | "unnatural_wording"
   | "confused_identity"
-  | "good";
+  | "good"
+  /** 空だった（ADR-0073 §決定1 / 作業単位 A-30 / API `1.16`。一覧の最後）。 */
+  | "empty_reply";
 
 /** 印を付ける／外す要求（`admin.rs` の `MarkReplyRequest`）。3つの欄はどれも必須。 */
 export interface MarkReplyRequest {
@@ -1047,6 +1049,11 @@ export interface ReplyOrigin {
   adapters: ReplyOriginAdapter[];
   /** その回に実際に送った値（プロファイルに書いた値ではない）。 */
   sent: ReplyOriginSent;
+  /**
+   * **空の本文を自動で引き直した回数**（0〜2。開けなかった引き直しも数える / ADR-0073 §決定2 / 作業単位 A-30 / API `1.16`）。
+   * **欄の無い古い行は `null`。** 会話の画面は、空の返答にだけ回数を言う（`emptyReply.ts` の `emptyRetriesOf`）。
+   */
+  empty_retries: number | null;
 }
 
 /** 拾った引数1つ（`ReplyOriginAdapter` の写し / ADR-0070 §決定3）。 */

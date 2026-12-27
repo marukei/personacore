@@ -2,7 +2,7 @@
 //!
 //! | 見るもの | テスト |
 //! |---|---|
-//! | 7種類すべてを付け・外し・読み戻せる。並びは付けた順ではなく §決定1 の表の順 | `every_kind_can_be_put_on_and_taken_off_and_reads_back_in_the_table_order` |
+//! | 8種類すべて（ADR-0073 で `empty_reply` を足した）を付け・外し・読み戻せる。並びは付けた順ではなく §決定1 の表の順 | `every_kind_can_be_put_on_and_taken_off_and_reads_back_in_the_table_order` |
 //! | 同じ会話の返答どうしで印を取り違えない（真ん中の返答で見る） | `marks_stay_with_the_reply_they_were_put_on` |
 //! | 付け直しは最初の時刻のまま。外すのも冪等。外してから付け直せる | `putting_a_mark_twice_keeps_the_first_time_and_taking_it_off_twice_is_fine` |
 //! | ほかの会話・ほかのキャラクター・利用者の発言・無い番号は断り、何も書かない | `a_message_that_is_not_a_reply_of_this_conversation_is_refused` |
@@ -125,7 +125,7 @@ async fn created_at_of(store: &Store, message_id: i64, kind: &str) -> String {
         .expect("印の行があること")
 }
 
-/// **7種類すべて**を、表の順と**逆の順**で付け、表の順で読み戻す。外すと1つずつ消える。
+/// **8種類すべて**を、表の順と**逆の順**で付け、表の順で読み戻す。外すと1つずつ消える。
 ///
 /// 期待値は**直書きの綴り**（`ReplyMarkKind::ALL` から作らない —— 綴りや並びを変える変異が両側で動く）。
 #[tokio::test]
@@ -154,6 +154,8 @@ async fn every_kind_can_be_put_on_and_taken_off_and_reads_back_in_the_table_orde
         "unnatural_wording",
         "confused_identity",
         "good",
+        // ADR-0073 §決定1（作業単位 A-30）。
+        "empty_reply",
     ];
     assert_eq!(labels(&last), table_order, "付けた口が返す並び");
     assert_eq!(
@@ -179,7 +181,12 @@ async fn every_kind_can_be_put_on_and_taken_off_and_reads_back_in_the_table_orde
             (ids.user, vec![]),
             (
                 ids.reply,
-                vec!["too_long", "out_of_voice", "confused_identity"]
+                vec![
+                    "too_long",
+                    "out_of_voice",
+                    "confused_identity",
+                    "empty_reply"
+                ]
             )
         ]
     );

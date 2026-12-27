@@ -23,6 +23,10 @@
 //! | [`both_held_closing_tags_are_relayed_before_the_third_attempt`] | ストリーミング | 捨てる2回の終わりのチャンクの閉じタグが、両方とも下流に流れる |
 //! | [`the_discarded_completion_tokens_are_absent_when_only_some_attempts_report_usage`] | 両方 | 捨てた回の一部だけが `usage` を返したら、生成数の欄は無し |
 //! | [`a_runaway_stream_is_cut_and_stored_but_a_complete_reply_is_not_cut`] | 両方 | 暴走の区間の合計が 256 文字に達したチャンクで中継を打ち切り、`length` と `[DONE]` で終えて保存する（引き直さない / ADR-0062 §決定4 / 作業単位 A-21b）。非ストリーミングは打ち切らない |
+//! | [`a_resent_utterance_reaches_the_upstream_once_after_a_blank_turn`] | 両方 | 空のまま保存した往復の後に同じ発言を同じ会話へ送り直すと、依頼にその発言は1回だけ。会話には2往復とも残る（ADR-0073 §決定3 / 作業単位 A-30）。対照は本文のある往復の後で2回 |
+//!
+//! **保存した返答の出どころの `empty_retries`**（ADR-0073 §決定2 / 作業単位 A-30）は、引き直しの回数を見る各腕で、
+//! 分解の行の `empty_retries` と同じ値かを見る（`Turn::saved_empty_retries`。0・1・2、開けなかった回を数える腕も）。
 //!
 //! 打ち切りの境目（255 / 256）・切れ目を変えたときの一致・引き直しで合計を捨てることは `server::relay` の単体テストが見る。
 //!
@@ -42,7 +46,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use personacore::domain::{CharacterId, DisplayName, Handle, Message, Persona};
+use personacore::domain::{CharacterId, DisplayName, Handle, Message, Persona, Role};
 use personacore::server::{
     App, AppConfig, BackgroundProbe, BindAddr, ENV_LLM_ENDPOINT, ENV_MAIN_MODEL, ENV_SUB_MODEL,
     ServerError, overlay_profile, parse_profiles,
@@ -359,9 +363,27 @@ struct Turn {
     log: String,
     /// 着地したセッション。
     session: i64,
+    /// **返答の行の `origin` の生の値**（ADR-0070 / 保存の時点で引き直しの回数が入る / ADR-0073 §決定2）。
+    reply_origins: Vec<Option<String>>,
 }
 
 impl Turn {
+    /// **保存した返答の出どころの `empty_retries`**（返答の行が1つであること）。
+    ///
+    /// 分解の行の `empty_retries` と同じ値になる（どちらも `EmptyRetry::retries` / ADR-0073 §決定2）。
+    fn saved_empty_retries(&self) -> Value {
+        assert_eq!(
+            self.reply_origins.len(),
+            1,
+            "返答の行は1つ: {:?}",
+            self.reply_origins
+        );
+        let stored = self.reply_origins[0]
+            .as_deref()
+            .expect("返答の行に出どころがあること");
+        serde_json::from_str::<Value>(stored).expect("JSON であること")["empty_retries"].clone()
+    }
+
     /// **このセッションの分解の行**（1本であること）。
     fn parse_line(&self) -> &str {
         let lines: Vec<&str> = self
@@ -458,6 +480,13 @@ async fn one_turn(script: Vec<ResponseTemplate>, main_extra: &Value, streaming: 
         .recent_messages(found.id, 10)
         .await
         .expect("会話履歴を読めること");
+    let reply_origins: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT origin FROM message WHERE session_id = ? AND role = 'assistant' ORDER BY id",
+    )
+    .bind(found.id.get())
+    .fetch_all(store.pool())
+    .await
+    .expect("返答の行を読めること");
     let requests = body_requests(&server).await;
 
     shutdown.send(()).expect("停止シグナルを送れること");
@@ -472,6 +501,7 @@ async fn one_turn(script: Vec<ResponseTemplate>, main_extra: &Value, streaming: 
         saved,
         log: log.contents_since(mark),
         session,
+        reply_origins,
     }
 }
 
@@ -615,6 +645,8 @@ async fn a_blank_reply_is_retried_once_on_a_face_without_reasoning_effort() {
     let returned: Value = serde_json::from_str(&turn.response).expect("JSON");
     assert_eq!(returned["choices"][0]["message"]["content"], json!(SECOND));
     assert_eq!(turn.saved_raw_reply(), SECOND, "raw_content は2回目の出力");
+    // **返答の出どころに引き直した回数が残る**（ADR-0073 §決定2）。
+    assert_eq!(turn.saved_empty_retries(), json!(1));
 
     let line = turn.parse_line();
     for field in [
@@ -666,6 +698,11 @@ async fn a_reply_with_a_body_is_sent_once() {
         .await;
         assert_eq!(turn.requests.len(), 1, "streaming={streaming}: 1往復だけ");
         assert_eq!(turn.saved_raw_reply(), SECOND, "streaming={streaming}");
+        assert_eq!(
+            turn.saved_empty_retries(),
+            json!(0),
+            "streaming={streaming}: 0 の回も書く（ADR-0073 §決定2）"
+        );
         let line = turn.parse_line();
         for field in [
             "empty_retries=0",
@@ -743,6 +780,11 @@ async fn a_third_attempt_is_sent_when_the_second_is_also_blank() {
         );
         turn.assert_requests_are_identical();
         assert_eq!(turn.saved_raw_reply(), SECOND, "streaming={streaming}");
+        assert_eq!(
+            turn.saved_empty_retries(),
+            json!(2),
+            "streaming={streaming}"
+        );
 
         let line = turn.parse_line();
         for field in [
@@ -830,6 +872,11 @@ async fn three_blank_replies_are_kept_without_a_fourth_request() {
             THIRD_BLANK,
             "streaming={streaming}: 3回目の空を保存する"
         );
+        assert_eq!(
+            turn.saved_empty_retries(),
+            json!(2),
+            "streaming={streaming}"
+        );
         let line = turn.parse_line();
         for field in [
             "outcome=empty",
@@ -885,6 +932,11 @@ async fn a_failed_third_attempt_keeps_the_second_blank_reply() {
             turn.saved_raw_reply(),
             SECOND_BLANK,
             "streaming={streaming}: 2回目の空を保存する"
+        );
+        assert_eq!(
+            turn.saved_empty_retries(),
+            json!(2),
+            "streaming={streaming}: 開けなかった3回目も数える（ADR-0073 §決定2）"
         );
         let line = turn.parse_line();
         for field in [
@@ -987,6 +1039,7 @@ async fn a_blank_cut_by_the_length_limit_allows_only_one_retry_in_either_order()
                 expected,
                 "{case}: 2回目の空を保存する"
             );
+            assert_eq!(turn.saved_empty_retries(), json!(1), "{case}");
             let line = turn.parse_line();
             for field in [
                 "outcome=empty",
@@ -1271,6 +1324,11 @@ async fn a_failed_retry_keeps_the_first_blank_reply() {
             turn.saved_raw_reply(),
             FIRST_BLANK,
             "streaming={streaming}: 1回目の空を保存する"
+        );
+        assert_eq!(
+            turn.saved_empty_retries(),
+            json!(1),
+            "streaming={streaming}: 開けなかった2回目も数える（ADR-0073 §決定2）"
         );
         let line = turn.parse_line();
         for field in [
@@ -1572,4 +1630,190 @@ async fn a_runaway_stream_is_cut_and_stored_but_a_complete_reply_is_not_cut() {
     assert_eq!(returned["choices"][0]["message"]["content"], json!(whole));
     assert_eq!(turn.saved_raw_reply(), whole, "保存も全文");
     assert!(turn.lines(RUNAWAY_CUT_LINE).is_empty());
+}
+
+// ------------------------------------------- 空のまま終わった回の送り直し（作業単位 A-30 / ADR-0073 §決定3）
+
+/// 送り直しの腕で使う発言。**ペルソナにも裏方の依頼にも現れない綴り**（数えるのはこの綴りの出現）。
+const RESENT_UTTERANCE: &str = "合言葉はやまびこ";
+
+/// 2往復の結果（[`resend_after`]）。
+struct Resent {
+    /// 本文の依頼（届いた順）。
+    requests: Vec<Value>,
+    /// 保存された会話（古い順）。
+    saved: Vec<Message>,
+}
+
+/// **1往復目を素の名前で送り、着地した会話へ同じ発言を `aoi@<id>` で送り直す**（画面の送り直しと同じ形 /
+/// ADR-0073 §決定3 —— 送り直しは、ふつうの発言と同じ経路を通る）。往復の間で裏方が終わるのを待つ。
+async fn resend_after(script: Vec<ResponseTemplate>, streaming: bool) -> Resent {
+    let _log = install_global_log(LOG_FILTER);
+    let dir = tempfile::tempdir().expect("一時ディレクトリ");
+    let server = upstream(script).await;
+    let config = config_of(&server.uri(), &json!({}), &dir.path().join("resend.sqlite"));
+    let app = App::bind(&config).await.expect("待ち受けを開始できること");
+    let store: Store = app.store().clone();
+    let character: CharacterId = store
+        .create_character(
+            &Handle::parse(HANDLE).expect("正当な名前であること"),
+            &DisplayName::parse("葵").expect("正当な表示名であること"),
+            &Persona::parse("落ち着いた口調で話す。").expect("正当なペルソナであること"),
+            None,
+            fixture_scale(),
+        )
+        .await
+        .expect("キャラクターを作成できること");
+    let port = app.local_addr().port();
+    let background: BackgroundProbe = app.background_probe();
+    let (shutdown, rx) = oneshot::channel::<()>();
+    let handle: JoinHandle<Result<(), ServerError>> = tokio::spawn(async move {
+        app.serve(async move {
+            let _ = rx.await;
+        })
+        .await
+    });
+
+    let mut session: Option<i64> = None;
+    for _ in 0..2 {
+        let model = session.map_or_else(|| HANDLE.to_owned(), |id| format!("{HANDLE}@{id}"));
+        let response = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+            .json(&json!({
+                "model": model,
+                "messages": [{"role": "user", "content": RESENT_UTTERANCE}],
+                "stream": streaming,
+            }))
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .expect("サーバへ接続できること");
+        let status = response.status();
+        let text = response.text().await.expect("本文を読めること");
+        assert!(status.is_success(), "{status}: {text}");
+        let landed = session_of(&text, streaming);
+        assert_eq!(*session.get_or_insert(landed), landed, "同じ会話に着地する");
+        let deadline = Instant::now() + WAIT_LIMIT;
+        while !background.is_idle() {
+            assert!(Instant::now() < deadline, "裏方の枠が空かない");
+            tokio::time::sleep(POLL_STEP).await;
+        }
+    }
+
+    let found = store
+        .find_session(character, session.expect("着地していること"))
+        .await
+        .expect("セッションを引けること")
+        .expect("セッションが在ること");
+    let saved = store
+        .recent_messages(found.id, 10)
+        .await
+        .expect("会話履歴を読めること");
+    let requests = body_requests(&server).await;
+    shutdown.send(()).expect("停止シグナルを送れること");
+    handle
+        .await
+        .expect("サーバタスクが panic しないこと")
+        .expect("正常に終了すること");
+    Resent { requests, saved }
+}
+
+/// 依頼の `messages` の中身に、その綴りが何回現れるか。
+fn occurrences_in(request: &Value, needle: &str) -> usize {
+    request["messages"]
+        .as_array()
+        .expect("messages が配列であること")
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .map(|content| content.matches(needle).count())
+        .sum()
+}
+
+/// **空のまま終わった往復の後に同じ発言を送り直すと、上流へ渡る依頼に、その発言は1回しか無い**（ADR-0073 §決定3。両方の経路）。
+///
+/// 空の往復は履歴から往復ごと落ちる（ADR-0025 §3・ADR-0053 §決定4）ので、送り直した発言だけが渡る。
+/// **空の往復は消えない** —— 会話には2往復とも残る（§決定3「空の往復は消さず、書き換えない」）。
+///
+/// **対照**: 1往復目に本文があれば、2往復目の依頼にはその発言が2回ある（履歴の分と、いまの分）。
+/// これが無いと、履歴を数えない走査でも「1回」が成り立ってしまう。
+#[tokio::test]
+async fn a_resent_utterance_reaches_the_upstream_once_after_a_blank_turn() {
+    let _serial = SERIAL.lock().await;
+    for streaming in [false, true] {
+        let blank = |_: usize| {
+            if streaming {
+                stream_thought_in_a_separate_field((FIRST_PROMPT, FIRST_COMPLETION))
+            } else {
+                completion("", Some((FIRST_PROMPT, FIRST_COMPLETION)))
+            }
+        };
+        let body = || {
+            if streaming {
+                stream_content(&SECOND_PARTS, (SECOND_PROMPT, SECOND_COMPLETION))
+            } else {
+                completion(SECOND, Some((SECOND_PROMPT, SECOND_COMPLETION)))
+            }
+        };
+
+        // ---- 1往復目は3回とも空（引き直しを使い切って空のまま保存）→ 送り直しは本文が返る。
+        let mut script: Vec<ResponseTemplate> = (0..3).map(blank).collect();
+        script.push(body());
+        let resent = resend_after(script, streaming).await;
+        assert_eq!(
+            resent.requests.len(),
+            4,
+            "streaming={streaming}: 前提: 1往復目は3回、送り直しは1回"
+        );
+        let rows: Vec<(Role, &str)> = resent
+            .saved
+            .iter()
+            .map(|message| (message.role, message.raw_content.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (Role::User, RESENT_UTTERANCE),
+                (Role::Assistant, ""),
+                (Role::User, RESENT_UTTERANCE),
+                (Role::Assistant, SECOND),
+            ],
+            "streaming={streaming}: 空の往復も送り直した往復も残る"
+        );
+        assert_eq!(
+            occurrences_in(&resent.requests[3], RESENT_UTTERANCE),
+            1,
+            "streaming={streaming}: 送り直しの依頼に発言は1回だけ: {}",
+            resent.requests[3]["messages"]
+        );
+        // **その1回は、いまの発言として最後にある**（履歴の側に残って、いまの発言が欠けた形ではない）。
+        // **空の返答も履歴に載っていない**（往復ごと落ちる。返答だけ残ると、利用者の発言の無い返答が渡る）。
+        let messages = resent.requests[3]["messages"]
+            .as_array()
+            .expect("messages が配列であること");
+        let last = messages.last().expect("発言があること");
+        assert_eq!(
+            (last["role"].as_str(), last["content"].as_str()),
+            (Some("user"), Some(RESENT_UTTERANCE)),
+            "streaming={streaming}: 最後はいまの発言: {messages:?}"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message["role"] == json!("assistant")
+                    && message["content"]
+                        .as_str()
+                        .is_none_or(|content| content.trim().is_empty())),
+            "streaming={streaming}: 空の返答が履歴に無いこと: {messages:?}"
+        );
+
+        // ---- 対照: 1往復目に本文があれば、2往復目の依頼には発言が2回ある。
+        let control = resend_after(vec![body(), body()], streaming).await;
+        assert_eq!(control.requests.len(), 2, "streaming={streaming}: 前提");
+        assert_eq!(
+            occurrences_in(&control.requests[1], RESENT_UTTERANCE),
+            2,
+            "streaming={streaming}: 対照: 履歴の発言も数えている: {}",
+            control.requests[1]["messages"]
+        );
+    }
 }

@@ -132,7 +132,7 @@ enum やスキーマで軸を固定すると、実験のたびにマイグレー
 |---|---|
 | `message_id` | 印を付けた返答（`message.id`） |
 | `session_id` | その返答の会話。**`(message_id, session_id)` で `message(id, session_id)` を指す複合外部キー**（`summary` / `generated_image` と同じ縛り。ほかの会話の返答を指す行は入らない） |
-| `kind` | 印の種類の綴り（`refused` / `too_long` / `too_short` / `out_of_voice` / `unnatural_wording` / `confused_identity` / `good`。綴りの正は `domain::ReplyMarkKind`） |
+| `kind` | 印の種類の綴り（`refused` / `too_long` / `too_short` / `out_of_voice` / `unnatural_wording` / `confused_identity` / `good` / `empty_reply`（[ADR-0073](adr/0073-when-a-reply-stays-empty.md) §決定1 で足した）。綴りの正は `domain::ReplyMarkKind`） |
 | `created_at` | 最初に付けた時刻（付け直しても変えない） |
 
 主キーは `(message_id, kind)`（同じ返答に同じ種類は1つだけ）。

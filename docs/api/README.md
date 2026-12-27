@@ -201,7 +201,7 @@ itself. It is served with `--no-ui` too, because it is part of the API, not of t
 carries the API version:
 
 ```
-x-personacore-api-version: 1.15
+x-personacore-api-version: 1.16
 ```
 
 That includes errors, 404 and 405 responses, the event stream and `/openapi.json`.
@@ -626,6 +626,10 @@ directory name that contains a comma can leave a part of itself behind. A `model
 `answered_name` that does not look like a path is not cut: this includes a relative path
 written with `/` that does not end in `.gguf`, such as `models/sub/foo.bin`.
 
+`origin.empty_retries` is how many times personacore asked the upstream again, on its own,
+because the reply came back with no text (0 to 2; a retry whose request failed still
+counts). It is `0` when no retry was needed, and `null` for replies written before API `1.16`.
+
 `origin` is `null` for the user's messages, for replies written before API `1.14`, and for a
 value that cannot be read; the conversation itself is not affected by an unreadable `origin`.
 
@@ -637,7 +641,7 @@ rejected with 400 rather than silently cut.
 ### Marks on replies
 
 You can put marks on the character's replies to note what you thought of them, for example
-to compare models or settings later. There are seven kinds, always listed in this order:
+to compare models or settings later. There are eight kinds, always listed in this order:
 
 | `kind` | Meaning |
 |---|---|
@@ -648,6 +652,7 @@ to compare models or settings later. There are seven kinds, always listed in thi
 | `unnatural_wording` | The wording is unnatural |
 | `confused_identity` | The character mixed itself up with the user |
 | `good` | A good reply, worth keeping as an example |
+| `empty_reply` | The reply was empty (added in API `1.16`) |
 
 A reply can carry several marks at once. There is no free-text note.
 
@@ -683,7 +688,7 @@ and are not copied when the character is copied.
 | The conversation is not this character's, or does not exist | 404 `session_not_found` |
 | `message_id` is not a message of that conversation (another conversation's, another character's, or no message) | 404 `message_not_found` |
 | `message_id` is one of the user's messages | 400 `message_not_a_reply` |
-| `kind` is not one of the seven kinds | 400 `mark_kind_unknown` |
+| `kind` is not one of the eight kinds | 400 `mark_kind_unknown` |
 | A field is missing, of the wrong type, or not known | 400 `invalid_body` |
 
 A future version may add kinds. If the database holds a kind this version does not know (for
@@ -1043,7 +1048,7 @@ header.
 
 ## Versioning and compatibility
 
-The current API version is `1.15`.
+The current API version is `1.16`.
 
 The API version is kept separately from the application version and is stated in the
 OpenAPI document (`info.version`) and in the `X-Personacore-Api-Version` header. The
@@ -1079,6 +1084,11 @@ segment (such as `v1`) into the paths under `/admin`.
   working; requests that reached personacore some other way (for example through another
   host name) may start to be refused within `1.x`. The `Host` / `Origin` checks were added
   this way.
+
+Changes in `1.16` (from `1.15`): a new mark kind, `empty_reply` (last in the list; see
+[Marks on replies](#marks-on-replies)), and a new field, `empty_retries`, in each reply's
+`origin` (see [Conversation history](#conversation-history)). It is `null` for replies written
+before this version; `origin.version` stays `1`. No other field changed.
 
 Changes in `1.15` (from `1.14`): a new route,
 `POST /admin/characters/{handle}/sessions/{session_id}/marks`, that puts a mark on a reply or

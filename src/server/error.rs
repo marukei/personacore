@@ -1015,7 +1015,7 @@ impl ApiError {
     pub const fn invalid_mark_kind() -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
-            message: "印の種類は refused / too_long / too_short / out_of_voice / unnatural_wording / confused_identity / good のどれかです",
+            message: "印の種類は refused / too_long / too_short / out_of_voice / unnatural_wording / confused_identity / good / empty_reply のどれかです",
             kind: "invalid_request_error",
             code: Some("mark_kind_unknown"),
         }

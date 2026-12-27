@@ -38,7 +38,7 @@ import {
   toggleSucceeded,
 } from "../src/lib/replyMarks";
 
-/** **ADR-0071 §決定1 の表を、そのまま手で写したもの。** */
+/** **ADR-0071 §決定1 の表に ADR-0073 §決定1 の1行を足したものを、そのまま手で写したもの。** */
 const TABLE: [ReplyMarkKind, string][] = [
   ["refused", "断った"],
   ["too_long", "長すぎる"],
@@ -47,6 +47,8 @@ const TABLE: [ReplyMarkKind, string][] = [
   ["unnatural_wording", "日本語が不自然"],
   ["confused_identity", "自分と相手を取り違えた"],
   ["good", "良い"],
+  // ADR-0073 §決定1（作業単位 A-30）。
+  ["empty_reply", "空だった"],
 ];
 
 function message(
@@ -68,7 +70,7 @@ function message(
 }
 
 describe("印の種類と言葉", () => {
-  it("7種類が表の順に並び、画面の言葉は表のとおり", () => {
+  it("8種類（ADR-0071 の7種類と ADR-0073 の「空だった」）が表の順に並び、画面の言葉は表のとおり", () => {
     expect(REPLY_MARK_KINDS.map((kind) => [kind, markLabel(kind)])).toEqual(TABLE);
   });
 
