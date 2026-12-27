@@ -192,6 +192,14 @@ pub(in crate::server) struct ReplyOrigin {
     adapters: Vec<ReplyOriginAdapter>,
     /// その回に実際に送った値。
     sent: ReplyOriginSent,
+    /// **空の本文を自動で引き直した回数**（0〜2 / [ADR-0073](../../docs/adr/0073-when-a-reply-stays-empty.md) §決定2 /
+    /// 作業単位 A-30 = marukei/personacore#107）。開けなかった引き直しも数える。引き直さなかった回は 0。
+    /// **この欄より前の行は `null`**（`version` は 1 のまま —— 欄を足しただけで、古い読み手は知らない欄を読み飛ばす）。
+    ///
+    /// **書くのは保存の時点**（[`TurnOrigin::stored`]）。回数は送った後でしか分からない。
+    #[serde(default)]
+    #[schema(required = true, minimum = 0, maximum = 2)]
+    empty_retries: Option<u8>,
 }
 
 /// 拾った引数1つ（ADR-0070 §決定3）。
@@ -298,27 +306,25 @@ impl ReplyOrigin {
                     bias: bias.bias(),
                 }),
             },
+            // **送る前には分からない**（保存の時点で [`TurnOrigin::stored`] が入れる）。
+            empty_retries: None,
         }
     }
 
-    /// **保存の行に添えるもの**にする。JSON にできなければ `None`（往復は保存する / §決定5）。
+    /// **保存の行に添えるもの**にする。JSON にするのは保存の時点（[`TurnOrigin::stored`]）。
     pub(in crate::server) fn into_turn_origin(self) -> TurnOrigin {
-        let profile = self.profile.clone();
-        let adapters = self.adapters.len();
-        let stored = match serde_json::to_string(&self) {
-            Ok(json) => Some(json),
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "返答の出どころを JSON にできませんでした（出どころなしで保存します）"
-                );
-                None
-            }
-        };
         TurnOrigin {
-            stored,
-            profile,
-            adapters,
+            profile: self.profile.clone(),
+            adapters: self.adapters.len(),
+            origin: Some(self),
+        }
+    }
+
+    /// **引き直しの回数を入れた写し**（保存の時点 / ADR-0073 §決定2）。
+    fn after_retries(self, empty_retries: u8) -> Self {
+        Self {
+            empty_retries: Some(empty_retries),
+            ..self
         }
     }
 
@@ -328,7 +334,7 @@ impl ReplyOrigin {
     /// |---|---|
     /// | `NULL` | `None`（`warn` は出さない —— 利用者の発言と、残っていない返答） |
     /// | 返答の行の、この版の形 | `Some` |
-    /// | **それ以外**（JSON でない・版が違う・形が違う・文字列でない・**利用者の行に値がある**・決まった綴りの欄（`arg` / `reasoning_effort`）に別の綴りがある・**有限でない数**がある） | `None` と **`warn` 1行** |
+    /// | **それ以外**（JSON でない・版が違う・形が違う・文字列でない・**利用者の行に値がある**・決まった綴りの欄（`arg` / `reasoning_effort`）に別の綴りがある・**有限でない数**がある・**引き直しの回数が 0〜2 の外**（ADR-0073 §決定2）） | `None` と **`warn` 1行** |
     ///
     /// `warn` に中身は載せない（利用者の環境の綴りを含みうる）。どの行かは `message_id` で引ける。
     pub(in crate::server) fn decode(
@@ -393,24 +399,47 @@ impl ReplyOrigin {
         {
             return Err("有限でない数があります");
         }
+        // **引き直しの回数は 0〜2**（ADR-0073 §決定2）。`u8` は 3〜255 を読めてしまう。範囲の外は、ほかの閉じた欄と同じく
+        // 出どころごと読めない値にする（会話は止めない / ADR-0070 §決定5）。上限は引き直しの側の定数そのもの。
+        if self
+            .empty_retries
+            .is_some_and(|retries| retries > super::empty_retry::MAX_RETRIES)
+        {
+            return Err("引き直しの回数が範囲の外です");
+        }
         Ok(())
     }
 }
 
 /// **保存の行に添えるもの**（`TurnSink` が持ち回る）。
 ///
-/// `stored` が返答の行の `origin` に入る。`profile` と `adapters` は「応答を分解しました」の行の欄（§決定6）。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// `origin` を保存の時点で JSON にして、返答の行の `origin` に入れる（[`Self::stored`]）。
+/// `profile` と `adapters` は「応答を分解しました」の行の欄（§決定6）。
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(in crate::server) struct TurnOrigin {
-    stored: Option<String>,
+    /// 組めなかった回（差し替え口を持たない起動）は `None`。
+    origin: Option<ReplyOrigin>,
     profile: Option<String>,
     adapters: usize,
 }
 
 impl TurnOrigin {
-    /// 返答の行に書く JSON（無ければ `NULL`）。
-    pub(in crate::server) fn stored(&self) -> Option<&str> {
-        self.stored.as_deref()
+    /// **返答の行に書く JSON**（無ければ `NULL`）。**引き直しの回数をここで入れる**（ADR-0073 §決定2 ——
+    /// 回数は送った後、保存の時点でしか分からない / `turn::TurnSink::persist`）。
+    ///
+    /// JSON にできなければ `None` と `warn` 1行（往復は保存する / ADR-0070 §決定5）。
+    pub(in crate::server) fn stored(&self, empty_retries: u8) -> Option<String> {
+        let origin = self.origin.clone()?.after_retries(empty_retries);
+        match serde_json::to_string(&origin) {
+            Ok(json) => Some(json),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "返答の出どころを JSON にできませんでした（出どころなしで保存します）"
+                );
+                None
+            }
+        }
     }
 
     /// プロファイルの名前（ログの欄）。
@@ -541,7 +570,10 @@ mod tests {
             &request,
         );
         // **文字列を通す**（DB と応答に乗るのは文字列。`to_value` は `f32` を `f64` へ広げた値になる）。
-        let json = as_written(&origin);
+        // **書くのは保存の時点**（引き直しの回数はそこで決まる / ADR-0073 §決定2）。1 回の腕で見る（0 と取り違えない）。
+        let stored = origin.clone().into_turn_origin();
+        let written = stored.stored(1).expect("JSON にできること");
+        let json: serde_json::Value = serde_json::from_str(&written).expect("JSON であること");
         assert_eq!(
             json,
             serde_json::json!({
@@ -560,20 +592,145 @@ mod tests {
                     "max_tokens": 512,
                     "end_token_bias": {"token": 2, "bias": -1.5},
                 },
+                "empty_retries": 1,
             })
         );
         // **読み戻せる**（見せる口が同じ形で返す）。
-        let stored = origin.clone().into_turn_origin();
-        assert_eq!(
-            ReplyOrigin::decode(
-                1,
-                Role::Assistant,
-                &StoredOrigin::Text(stored.stored().expect("JSON にできること").to_owned())
-            ),
-            Some(origin)
-        );
+        let decoded = ReplyOrigin::decode(1, Role::Assistant, &StoredOrigin::Text(written))
+            .expect("読めること");
+        assert_eq!(decoded, origin.after_retries(1));
+        assert_eq!(decoded.empty_retries, Some(1));
         assert_eq!(stored.profile(), Some("split"));
         assert_eq!(stored.adapters(), 1);
+    }
+
+    /// **引き直しの回数は、保存の時点で渡された値がそのまま入る**（ADR-0073 §決定2。0 の回も書く）。
+    #[test]
+    fn the_retry_count_is_written_as_given_including_zero() {
+        let stored = ReplyOrigin::for_turn(
+            &face(FaceOrigin::default()),
+            None,
+            &ChatRequest::new(vec![]),
+        )
+        .into_turn_origin();
+        for (given, expected) in [
+            (0, serde_json::json!(0)),
+            (1, serde_json::json!(1)),
+            (2, serde_json::json!(2)),
+        ] {
+            let json: serde_json::Value =
+                serde_json::from_str(&stored.stored(given).expect("JSON にできること"))
+                    .expect("JSON であること");
+            assert_eq!(json["empty_retries"], expected, "{given}");
+        }
+        // **出どころを組めなかった回は、回数があっても `NULL`**（往復は保存する / ADR-0070 §決定5）。
+        assert_eq!(TurnOrigin::default().stored(2), None);
+    }
+
+    /// **欄の無い古い行は `null` として読む**（ADR-0073 §決定2。`version` は 1 のまま）。`warn` は出さない。
+    #[test]
+    fn an_old_row_without_the_retry_count_reads_as_null() {
+        let mut old: serde_json::Value = serde_json::from_str(
+            &ReplyOrigin::for_turn(
+                &face(FaceOrigin::default()),
+                None,
+                &ChatRequest::new(vec![]),
+            )
+            .into_turn_origin()
+            .stored(2)
+            .expect("JSON にできること"),
+        )
+        .expect("JSON であること");
+        assert!(
+            old.as_object_mut()
+                .expect("オブジェクトであること")
+                .remove("empty_retries")
+                .is_some(),
+            "前提: 新しい行には欄がある"
+        );
+        let output = crate::testlog::captured_under_default_filter(|| {
+            let decoded =
+                ReplyOrigin::decode(3, Role::Assistant, &StoredOrigin::Text(old.to_string()))
+                    .expect("古い行も読めること");
+            assert_eq!(decoded.empty_retries, None);
+            // **応答では欄が `null` として出る**（無い欄にしない）。
+            assert_eq!(
+                as_written(&decoded)["empty_retries"],
+                serde_json::Value::Null
+            );
+        });
+        assert!(!output.contains(UNREADABLE_ORIGIN_LINE), "{output}");
+    }
+
+    /// **範囲の外の回数（0〜2 の外・整数でない・文字列）は読めない値**（ADR-0070 §決定5 の考え方 / ADR-0073 §決定2）。
+    ///
+    /// 出どころ全体を `null` にして `warn` 1行（ほかの閉じた欄と同じ扱い）。会話は止めない。
+    #[test]
+    fn a_retry_count_outside_zero_to_two_is_unreadable() {
+        let good: serde_json::Value = serde_json::from_str(
+            &ReplyOrigin::for_turn(
+                &face(FaceOrigin::default()),
+                None,
+                &ChatRequest::new(vec![]),
+            )
+            .into_turn_origin()
+            .stored(0)
+            .expect("JSON にできること"),
+        )
+        .expect("JSON であること");
+        let with = |raw: &str| -> String {
+            let mut json = good.clone();
+            json["empty_retries"] = serde_json::json!("pc-a30-placeholder");
+            json.to_string().replace("\"pc-a30-placeholder\"", raw)
+        };
+        for raw in ["3", "255", "256", "-1", "1.5", "\"1\"", "true", "[]"] {
+            let stored = with(raw);
+            let output = crate::testlog::captured_under_default_filter(|| {
+                assert_eq!(
+                    ReplyOrigin::decode(9, Role::Assistant, &StoredOrigin::Text(stored.clone())),
+                    None,
+                    "{raw}: {stored}"
+                );
+            });
+            let warned: Vec<&str> = output
+                .lines()
+                .filter(|line| line.contains(UNREADABLE_ORIGIN_LINE))
+                .collect();
+            assert_eq!(warned.len(), 1, "{raw}: warn は1行: {output}");
+            assert!(warned[0].contains("message_id=9"), "{raw}: {}", warned[0]);
+        }
+        // 対照: 境目の内側（0 / 2）と `null` は読める。
+        for raw in ["0", "2", "null"] {
+            assert!(
+                ReplyOrigin::decode(9, Role::Assistant, &StoredOrigin::Text(with(raw))).is_some(),
+                "{raw}"
+            );
+        }
+    }
+
+    /// **知らない欄は読み飛ばす**（ADR-0073 §決定2 —— 古い版の personacore が新しい行を読んでも止まらない）。
+    ///
+    /// 古い版の読み手は、この型から `empty_retries` を除いたもので、どちらも `deny_unknown_fields` を持たない
+    /// （A-28 の `ReplyOrigin` の derive を読んで確かめた）。ここではいまの読み手に、知らない欄を植えて通す。
+    #[test]
+    fn an_unknown_field_is_skipped() {
+        let mut json: serde_json::Value = serde_json::from_str(
+            &ReplyOrigin::for_turn(
+                &face(FaceOrigin::default()),
+                None,
+                &ChatRequest::new(vec![]),
+            )
+            .into_turn_origin()
+            .stored(1)
+            .expect("JSON にできること"),
+        )
+        .expect("JSON であること");
+        json["pc_a30_field_from_a_later_version"] = serde_json::json!({"x": 1});
+        json["sent"]["pc_a30_nested_field"] = serde_json::json!(true);
+        let decoded =
+            ReplyOrigin::decode(1, Role::Assistant, &StoredOrigin::Text(json.to_string()))
+                .expect("知らない欄があっても読めること");
+        assert_eq!(decoded.empty_retries, Some(1));
     }
 
     /// **プロファイルに書いた鍵・個人のパス・宛先の利用者名とパスワードは、残す形のどこにも出ない**（§決定3）。
@@ -631,9 +788,8 @@ mod tests {
         );
         let stored = origin
             .into_turn_origin()
-            .stored()
-            .expect("JSON にできること")
-            .to_owned();
+            .stored(0)
+            .expect("JSON にできること");
         for secret in SECRETS {
             assert!(!stored.contains(secret), "{secret} が残った: {stored}");
         }

@@ -9,7 +9,8 @@
 import type { MessageView, ReplyMarkKind, ReplyMarksView } from "./api";
 
 /**
- * **印の種類。並びは ADR-0071 §決定1 の表の順**（サーバが `marks` を返す順と同じ）。
+ * **印の種類。並びは ADR-0071 §決定1 の表の順に、ADR-0073 §決定1 の `empty_reply` を最後に足したもの**
+ * （サーバが `marks` を返す順と同じ）。
  *
  * **使い始めた種類の意味は変えない**（同 §決定1）。言葉を変えるときも、同じ意味の言い換えに留める。
  */
@@ -21,6 +22,8 @@ export const REPLY_MARK_KINDS: readonly ReplyMarkKind[] = [
   "unnatural_wording",
   "confused_identity",
   "good",
+  // ADR-0073 §決定1（作業単位 A-30）で足した。一覧の最後。
+  "empty_reply",
 ];
 
 /** **画面の言葉**（表のとおり）。`Record` なので、種類を足したら言葉を書くまで型検査が通らない。 */
@@ -32,6 +35,7 @@ const LABELS: Record<ReplyMarkKind, string> = {
   unnatural_wording: "日本語が不自然",
   confused_identity: "自分と相手を取り違えた",
   good: "良い",
+  empty_reply: "空だった",
 };
 
 export function markLabel(kind: ReplyMarkKind): string {

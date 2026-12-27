@@ -5,7 +5,7 @@
 //!
 //! | 見るもの | テスト |
 //! |---|---|
-//! | 7種類を付け・外し、応答と会話を読む口の両方で、表の順に返る | `every_kind_is_put_on_and_taken_off_through_the_route` |
+//! | 8種類（ADR-0073 で `empty_reply` を足した）を付け・外し、応答と会話を読む口の両方で、表の順に返る | `every_kind_is_put_on_and_taken_off_through_the_route` |
 //! | 真ん中の返答に付けた印が、隣の返答に載らない | `a_mark_shows_on_the_reply_it_was_put_on_only` |
 //! | 同じ依頼を2回送っても同じ答え | `the_same_request_twice_answers_the_same` |
 //! | 断り方（404 / 400）と、確かめる順（パス → 本文 → キャラクター → 会話 → 返答） | `refusals_say_what_to_fix_in_the_documented_order` |
@@ -47,7 +47,7 @@ const EXTRACTION_MARKER: &str = "後の会話で役に立つ事実だけを";
 const REPLY: &str = "「おかえりなさい」 彼女は本を閉じた。";
 
 /// 表の順の綴り（**直書き**。`ReplyMarkKind::ALL` から作らない）。
-const TABLE_ORDER: [&str; 7] = [
+const TABLE_ORDER: [&str; 8] = [
     "refused",
     "too_long",
     "too_short",
@@ -55,6 +55,8 @@ const TABLE_ORDER: [&str; 7] = [
     "unnatural_wording",
     "confused_identity",
     "good",
+    // ADR-0073 §決定1（作業単位 A-30）。
+    "empty_reply",
 ];
 
 fn upstream_body(model: &str, content: &str) -> String {
@@ -334,7 +336,7 @@ fn marks_body(session: i64, message_id: i64, marks: &[&str]) -> Value {
     })
 }
 
-/// **7種類すべて**を、表の順を崩して付け、表の順で返る（付けた口の応答と、会話を読む口の両方）。
+/// **8種類すべて**を、表の順を崩して付け、表の順で返る（付けた口の応答と、会話を読む口の両方）。
 #[tokio::test]
 async fn every_kind_is_put_on_and_taken_off_through_the_route() {
     let harness = Harness::start().await;
@@ -345,6 +347,7 @@ async fn every_kind_is_put_on_and_taken_off_through_the_route() {
 
     let shuffled = [
         "good",
+        "empty_reply",
         "too_short",
         "confused_identity",
         "refused",
@@ -480,7 +483,7 @@ async fn refusals_say_what_to_fix_in_the_documented_order() {
     );
     let not_a_reply = error("印を付けられるのは返答だけです", "message_not_a_reply");
     let kind_unknown = error(
-        "印の種類は refused / too_long / too_short / out_of_voice / unnatural_wording / confused_identity / good のどれかです",
+        "印の種類は refused / too_long / too_short / out_of_voice / unnatural_wording / confused_identity / good / empty_reply のどれかです",
         "mark_kind_unknown",
     );
     let invalid_body = error("リクエスト本文の形式が不正です", "invalid_body");
@@ -746,7 +749,7 @@ async fn the_success_log_does_not_carry_the_reply() {
     harness.stop().await;
 }
 
-/// 2往復の会話を、本番の入口から走らせる。`marked` なら1往復目の返答に7種類すべてを付けてから2往復目を送る。
+/// 2往復の会話を、本番の入口から走らせる。`marked` なら1往復目の返答に全種類（8種類）を付けてから2往復目を送る。
 ///
 /// 返すのは**上流へ出た依頼の全部**（本文・抽出・提案・変容。届いた順）。
 async fn run_two_turns(marked: bool) -> Vec<Value> {
@@ -785,7 +788,7 @@ async fn run_two_turns(marked: bool) -> Vec<Value> {
 
 /// **印は会話の組み立てに使わない**（ADR-0071 §決定5）。**印の有無で、上流へ出る依頼が1バイトも変わらない。**
 ///
-/// 同じ台本を2つのサーバで走らせ、片方だけ1往復目の返答に7種類すべてを付ける。
+/// 同じ台本を2つのサーバで走らせ、片方だけ1往復目の返答に全種類（8種類）を付ける。
 /// 2往復目の本文の依頼と抽出の依頼（と、裏方の残りの依頼）を、全部そのまま突き合わせる。
 #[tokio::test]
 async fn marks_do_not_reach_any_request_to_the_upstream() {

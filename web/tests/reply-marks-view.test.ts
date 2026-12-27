@@ -51,6 +51,7 @@ const ORDER: ReplyMarkKind[] = [
   "unnatural_wording",
   "confused_identity",
   "good",
+  "empty_reply",
 ];
 
 function message(id: number, role: "user" | "assistant", raw: string): MessageView {
@@ -225,7 +226,7 @@ describe("畳んでおき、付いている印は開かなくても読める", (
     }
   });
 
-  it("開くと7つの印の釦が表の順に並び、どれが付いているかを `aria-pressed` で名乗る", () => {
+  it("開くと8つの印の釦が表の順に並び、どれが付いているかを `aria-pressed` で名乗る", () => {
     const view = render(known(1002, ["too_short"]));
     try {
       openPanel();
@@ -238,6 +239,7 @@ describe("畳んでおき、付いている印は開かなくても読める", (
         ["「日本語が不自然」の印", "false"],
         ["「自分と相手を取り違えた」の印", "false"],
         ["「良い」の印", "false"],
+        ["「空だった」の印", "false"],
       ]);
       // **キーボードで押せる**（本物の釦で、押せなくしていない）。
       for (const button of buttons()) {
@@ -561,7 +563,7 @@ describe("番号の分からない返答（この画面で送った回）", () =
       byName("もう一度確かめる").click();
       await settle();
       expect(located).toEqual([1002]);
-      expect(pressed()).toHaveLength(7);
+      expect(pressed()).toHaveLength(8);
     } finally {
       void unmount(view);
     }
@@ -651,7 +653,7 @@ describe("番号の分からない返答（この画面で送った回）", () =
       openPanel();
       await settle();
       expect(calls).toHaveLength(1);
-      expect(pressed()).toHaveLength(7);
+      expect(pressed()).toHaveLength(8);
     } finally {
       void unmount(view);
     }

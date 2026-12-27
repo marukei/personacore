@@ -39,6 +39,7 @@ const ORDER: ReplyMarkKind[] = [
   "unnatural_wording",
   "confused_identity",
   "good",
+  "empty_reply",
 ];
 
 let target: HTMLElement;

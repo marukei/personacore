@@ -208,7 +208,13 @@ const STABILITY_EXTENSION: &str = "x-personacore-stability";
 /// `GET …/messages` の1件（`MessageView`）の欄 `marks`（印の綴りの配列。表の順。利用者の発言と印の無い返答は空）。
 /// 新しい失敗 404 `message_not_found`、400 `message_not_a_reply` / `mark_kind_unknown`。口・応答の欄・失敗の追加だけなので
 /// 小さい側。**印は会話の組み立てに使わない**（上流へ送るものは変わらない / §決定5）。
-pub const API_VERSION: &str = "1.15";
+///
+/// **`1.16`**（作業単位 A-30 = marukei/personacore#107 / ADR-0073 §決定1・2・5）: 印の種類に値 `empty_reply`（空だった。
+/// 一覧の最後。依頼の `kind` と、`MessageView` / `ReplyMarksView` の `marks` の `enum` の両方に増える）と、返答の出どころ
+/// （`origin`）の欄 `empty_retries`（空の本文を自動で引き直した回数 0〜2。この欄より前の返答は `null`）。要求と応答の
+/// `enum` の値と応答の欄の追加だけなので小さい側。出どころの `version` は 1 のまま。
+/// 既存の7種類の印と、既存の欄の意味は変えていない。
+pub const API_VERSION: &str = "1.16";
 
 /// **ルータに届いた要求への全部の応答に付ける、API の版のヘッダの名前**
 /// （HTTP では大文字小文字を区別しない。仕様書の `headers` の鍵もこの綴り）。
@@ -1793,6 +1799,8 @@ mod tests {
                     json!("unnatural_wording"),
                     json!("confused_identity"),
                     json!("good"),
+                    // ADR-0073 §決定1（作業単位 A-30）。
+                    json!("empty_reply"),
                 ],
             ),
             (
@@ -2343,6 +2351,26 @@ mod tests {
                 .any(|part| part["$ref"] == json!("#/components/schemas/ServerView")),
             "保存の応答が GET と同じ形（ServerView）を含んでいない: {saved}"
         );
+    }
+
+    /// **出どころの `empty_retries` の範囲は、引き直しの上限そのもの**（ADR-0073 §決定2 / 作業単位 A-30）。
+    ///
+    /// 仕様書の `maximum` は属性に書いた数（`#[schema(maximum = 2)]`）で、定数から作れない。読む側の範囲の検査は
+    /// `empty_retry::MAX_RETRIES` を使うので、上限を変えたときに仕様書だけが古い数を名乗らないよう、ここで突き合わせる。
+    /// `null` を許すこと（この欄より前の行）も見る。
+    #[test]
+    fn the_retry_count_range_in_the_document_is_the_retry_limit() {
+        let document = document();
+        let origin = schema(&document, "ReplyOrigin");
+        assert!(required(origin).contains(&"empty_retries"), "{origin}");
+        let retries = &origin["properties"]["empty_retries"];
+        assert_eq!(retries["minimum"], json!(0), "{retries}");
+        assert_eq!(
+            retries["maximum"],
+            json!(super::super::empty_retry::MAX_RETRIES),
+            "{retries}"
+        );
+        assert!(admits_null(retries), "{retries}");
     }
 
     /// **エラーの形**（`{"error": {"message", "type", "code"?}}` / `error` モジュールの doc）。

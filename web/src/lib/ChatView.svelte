@@ -40,7 +40,23 @@
   import { hrefFor, labelFor } from "./router";
   import ProposalPrompt from "./ProposalPrompt.svelte";
   import ReplyMarks from "./ReplyMarks.svelte";
-  import { boundsAmong, seenOf, type ReplyTarget, type SentEntry } from "./replyMarks";
+  import {
+    boundsAmong,
+    locateReply,
+    needsOlder,
+    seenOf,
+    type ReplyTarget,
+    type SentEntry,
+  } from "./replyMarks";
+  import {
+    RESEND_ELSEWHERE_LINE,
+    RESEND_LABEL,
+    emptyReplyLines,
+    emptyRetriesOf,
+    isEmptyReply,
+    latestReply,
+    resendOf,
+  } from "./emptyReply";
   import SessionPicker from "./SessionPicker.svelte";
 
   let {
@@ -206,6 +222,11 @@
         outcome: StreamOutcome | null;
         /** 送った相手（この回の印は、この相手の会話へ付ける）。 */
         character: string;
+        /**
+         * **空のまま保存された回の、自動の引き直しの回数**（ADR-0073 §決定4 / 作業単位 A-30）。分からなければ `null`。
+         * 応答の流れには載らないので、**空だった回だけ**会話を読んで引き当てる（`lookUpEmptyRetries`）。
+         */
+        emptyRetries: number | null;
       } & Omit<SentEntry, "key" | "raw">);
 
   /** 次の回の `key`。 */
@@ -361,6 +382,41 @@
     }
     return fresh ? "新しい会話" : "最新の会話の続き";
   });
+
+  /**
+   * **会話のいちばん新しい返答**（ADR-0073 §決定3 / 作業単位 A-30 / 判断は `emptyReply.ts` の `latestReply`）。
+   *
+   * この画面で保存まで届いた回があればその最後、無ければ過去のやり取りの最後。**保存されなかった回は数えない**
+   * （会話に1行も書かれていない）。`reloadLanded` が往復を落として過去を読み直しても、落とした往復は読み直した
+   * 過去の最後に入るので、同じ返答を指し続ける。
+   */
+  const latest = $derived(
+    latestReply(
+      turns.flatMap((turn) =>
+        turn.role === "assistant"
+          ? [
+              {
+                key: turn.key,
+                persisted: turn.outcome !== null && isPersisted(turn.outcome),
+                raw: turn.raw,
+                character: turn.character,
+                sessionId: turn.sessionId,
+                userText: turn.userText,
+              },
+            ]
+          : [],
+      ),
+      history,
+    ),
+  );
+
+  /** **送り直しの釦の状態**（出さない・押せる・押せない / `emptyReply.ts` の `resendOf`）。 */
+  const resend = $derived(
+    resendOf(latest, { handle, pinned, fresh, inFlight, hold: face.hold }),
+  );
+
+  /** 送信の欄（送り直した後に、ここへ入力の場所を戻す）。 */
+  let textarea = $state<HTMLTextAreaElement | null>(null);
 
   // 経過秒。**「反応が無い」と思わせないため**に、最初の1文字が来るまでも数え続ける。
   $effect(() => {
@@ -784,23 +840,49 @@
     controller?.abort();
   }
 
+  /**
+   * **いま送れるか**（送信と送り直しの両方の守り）。**本文の面が載っていなければ送らない**（作業単位 D-16）。
+   * **釦を塞ぐだけでは足りない** —— Ctrl+Enter（`onKeydown`）も送信を通り、送り直しの釦も同じここを通る。
+   */
+  function canDeliver(model: string | null, text: string): boolean {
+    return model !== null && handle !== null && text !== "" && !inFlight && face.hold === null;
+  }
+
+  /** **入力欄の発言を送る**（送り先は帯の `outgoingModel`）。送れたら下書きを空にする。 */
   async function send(): Promise<void> {
     const model = outgoingModel;
-    const character = handle;
     const text = draft.trim();
-    // **本文の面が載っていなければ送らない**（作業単位 D-16）。**釦を塞ぐだけでは足りない** ——
-    // Ctrl+Enter（`onKeydown`）もここを通る。
-    if (
-      model === null ||
-      character === null ||
-      text === "" ||
-      inFlight ||
-      face.hold !== null
-    ) {
+    if (!canDeliver(model, text) || model === null) {
+      return;
+    }
+    draft = "";
+    await deliver(model, text);
+  }
+
+  /**
+   * **空のまま終わった返答の前の発言を、同じ会話へもう一度送る**（ADR-0073 §決定3 / 作業単位 A-30）。
+   *
+   * * **送信と同じ経路**（`deliver`）。新しい口は作らない。会話には空の往復と送り直した往復の両方が残る。
+   * * **下書きには触らない**（入力中の文を消さない・送らない）。
+   * * 送り先と発言は `resend`（`emptyReply.ts` の `resendOf`）が決める —— その返答の会話を番号で指す。
+   * * **押した後は入力欄へ戻す**（釦は送り直しが保存まで届くと消える。フォーカスを消えた釦に残さない）。
+   */
+  async function resendEmpty(): Promise<void> {
+    const state = resend;
+    if (state.kind !== "ready" || !canDeliver(state.model, state.text)) {
+      return;
+    }
+    textarea?.focus();
+    await deliver(state.model, state.text);
+  }
+
+  /** **1回の送信**（送信と送り直しが通る1本の経路）。守りはここでも見る（`canDeliver`）。 */
+  async function deliver(model: string, text: string): Promise<void> {
+    const character = handle;
+    if (!canDeliver(model, text) || character === null) {
       return;
     }
 
-    draft = "";
     turns.push({ key: ++turnKeys, role: "user", text });
     // **返答の印のために、送る前に見えていた会話の最後の番号を残す**（作業単位 A-29b / `replyMarks.ts` の `boundsAmong`）。
     const index =
@@ -810,11 +892,14 @@
         raw: "",
         outcome: null,
         character,
+        emptyRetries: null,
         userText: text,
         sessionId: null,
         messageId: null,
         seen: history === null ? null : seenOf(history.sessionId, history.messages),
       }) - 1;
+    /** この回の返答の `key`（位置は `reloadLanded` の `splice` でずれうるので、後から引くときはこちらで引く）。 */
+    const replyKey = turnKeys;
 
     controller = new AbortController();
     startedAt = Date.now();
@@ -889,6 +974,11 @@
     // **保存まで届いた回だけ、提案を取りに行く合図を進める**（`persistedTurns` の doc）。
     if (isPersisted(outcome)) {
       persistedTurns += 1;
+      // **空のまま保存された回だけ、自動の引き直しの回数を読みに行く**（`lookUpEmptyRetries` の doc）。
+      const saved = turns.find((candidate) => candidate.key === replyKey);
+      if (saved?.role === "assistant" && saved.sessionId !== null && isEmptyReply(saved.raw)) {
+        void lookUpEmptyRetries(replyKey, character, saved.sessionId);
+      }
     }
 
     // **完結しなかった回（利用者の中止を除く）の直後は、本文の面の状態をすぐ読み直す**
@@ -949,6 +1039,43 @@
     );
   }
 
+  /**
+   * **空のまま保存された回の、自動の引き直しの回数を読む**（ADR-0073 §決定2・4 / 作業単位 A-30）。
+   *
+   * 回数は返答の出どころ（`origin.empty_retries`）にあり、OpenAI 互換の応答の流れには載らない（形は変えない）。
+   * **空だった回だけ**、着地した会話の最新の1ページを読み、印と同じ規則（`replyMarks.ts` の `locateReply` /
+   * `boundsAmong`）でその回の返答を引き当てる。**送るたびには読まない。**
+   *
+   * **分かるときだけ言う**（§決定4）。1ページで下限に届かない・引き当てが決まらない・読めないときは、何も言わない
+   * （失敗も言わない —— 言わなくても何も壊れない）。たとえば自動で引き直して捨てた回が空白や閉じた思考を流していると、
+   * 画面に届いた生出力と保存された生出力が違うので引き当たらない（`ReplyMarks.svelte` の「守れていないこと」と同じ）。
+   * 過去のやり取りとして読み直せば、出どころから出る。
+   */
+  async function lookUpEmptyRetries(key: number, character: string, sessionId: number): Promise<void> {
+    const sentTurn = turns.find((turn) => turn.key === key);
+    if (sentTurn?.role !== "assistant") {
+      return;
+    }
+    const sent = { userText: sentTurn.userText, raw: sentTurn.raw };
+    try {
+      const page = await listSessionMessages(character, sessionId, undefined, lifetime.signal);
+      if (lifetime.signal.aborted) {
+        return;
+      }
+      const bounds = boundsAmong(sentEntries(), key);
+      if (needsOlder(page, bounds.after)) {
+        return;
+      }
+      const found = locateReply(page.messages, sent, bounds);
+      const turn = turns.find((candidate) => candidate.key === key);
+      if (found.kind === "found" && turn?.role === "assistant") {
+        turn.emptyRetries = emptyRetriesOf(found.message.origin);
+      }
+    } catch {
+      // **言わない**（上の doc）。回数が分からないだけで、送り直しも印も今までどおり使える。
+    }
+  }
+
   function onKeydown(event: KeyboardEvent): void {
     if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
       event.preventDefault();
@@ -973,9 +1100,10 @@
   **剥がして空になった回は「応答が空でした。」に入る**（思考だけの回・閉じない思考の回）。
   見張り番は `tests/chat-view-thinking.test.ts`。
 -->
-{#snippet replyBody(raw: string)}
+{#snippet replyBody(raw: string, retries: number | null, isLatest: boolean)}
   {@const body = stripThinking(raw).text}
-  {#if body.trim() === ""}
+  <!-- **判定は `emptyReply.ts` の `isEmptyReply`**（送り直しの釦の判定と1つにする / 作業単位 A-30。中身は `trim()` のまま）。 -->
+  {#if isEmptyReply(raw)}
     <!--
       **見える文字が1つも来ないまま `[DONE]` に至った。** 言わないと
       **見出しだけが並んで無言に見える**——
@@ -1021,7 +1149,33 @@
       **`trim()` を入れると、空白しか届いていない受信中の回が
       「応答を待っています…」に戻り、届いていることが画面から消える。**
     -->
-    <p class="note">応答が空でした。</p>
+    <!--
+      **何が起きたかを言う**（ADR-0073 §決定4 / 作業単位 A-30）: 空だったこと・自動でやり直した回数（分かって 1 回以上のとき）・
+      この往復は次の回から相手に渡らないこと（履歴から往復ごと落ちる）。言葉は `emptyReply.ts` の `emptyReplyLines`。
+    -->
+    <!--
+      **鍵は言葉そのもの**（行ごとに違う）。添字を鍵にすると、回数が後から届いたとき（`lookUpEmptyRetries`）に
+      2行目以降のノードが書き換わり、読み上げが同じ言葉を言い直しうる。言葉を鍵にすれば、1行足すだけになる。
+    -->
+    {#each emptyReplyLines(retries) as line (line)}
+      <p class="note">{line}</p>
+    {/each}
+    {#if isLatest && resend.kind !== "none"}
+      <!--
+        **会話のいちばん新しい返答にだけ、送り直しの釦**（ADR-0073 §決定3）。押すと、その前の発言を同じ会話へ送る。
+        **押せないときも `disabled` にしない**（`aria-disabled` で名乗るだけ）—— 押せなくするとフォーカスが外れ、
+        キーボードで操作していた人が場所を失う（`ReplyMarks.svelte` と同じ）。押下は `resendEmpty` が改めて確かめる。
+      -->
+      <button
+        type="button"
+        class="resend"
+        aria-disabled={resend.kind === "ready" ? undefined : "true"}
+        onclick={() => void resendEmpty()}>{RESEND_LABEL}</button
+      >
+      {#if resend.kind === "blocked" && resend.reason === "elsewhere"}
+        <p class="note" data-resend-elsewhere="1">{RESEND_ELSEWHERE_LINE}</p>
+      {/if}
+    {/if}
   {:else}
     {@const parsed = split(body)}
     {#if parsed.kind === "split"}
@@ -1275,7 +1429,11 @@
             <p class="body">{message.raw_content}</p>
           {:else}
             <span class="who">相手</span>
-            {@render replyBody(message.raw_content)}
+            {@render replyBody(
+              message.raw_content,
+              emptyRetriesOf(message.origin),
+              latest?.kind === "history" && latest.messageId === message.id,
+            )}
             <!-- **返答の印**（作業単位 A-29b / `ReplyMarks.svelte`）。**利用者の発言には出さない。** -->
             <ReplyMarks
               {handle}
@@ -1323,7 +1481,11 @@
         {:else}
           <span class="who">相手</span>
           {#if turn.outcome !== null && turn.outcome.kind === "done"}
-            {@render replyBody(turn.raw)}
+            {@render replyBody(
+              turn.raw,
+              turn.emptyRetries,
+              latest?.kind === "turn" && latest.key === turn.key,
+            )}
           {:else}
             <!--
               **受信中も思考は剥がす**（ADR-0053 §決定4 / 作業単位 B-61）。閉じないうちは
@@ -1410,6 +1572,7 @@
     }}
   >
     <textarea
+      bind:this={textarea}
       bind:value={draft}
       onkeydown={onKeydown}
       rows="3"
@@ -1559,6 +1722,11 @@
   }
 
   .note {
+    margin: 0.2rem 0;
+  }
+
+  /* **送り直しの釦**（作業単位 A-30）。空だった言葉の下に、同じ間隔で置く。 */
+  .resend {
     margin: 0.2rem 0;
   }
 

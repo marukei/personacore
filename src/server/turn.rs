@@ -319,7 +319,8 @@ impl TurnSink {
     ///
     /// **`raw_reply` は採用した回の生の出力**（空の本文を引き直した回は最後に送った回。開けなかったらその手前の回 /
     /// ADR-0059 §決定3・追記（2026-11-13））。
-    /// `retry` は引き直しの記録で、分解の行の欄にだけ載る（保存する2件には影響しない）。
+    /// `retry` は引き直しの記録。分解の行の欄に載り、**返答の行の出どころの `empty_retries` にも入る**
+    /// （ADR-0073 §決定2 / 作業単位 A-30）。保存する2件の本文（`raw_content` と分解した列）には影響しない。
     pub(super) async fn persist(&self, raw_reply: &str, retry: EmptyRetry) {
         let turn = turn_messages(&self.user_message, raw_reply, &self.stats);
 
@@ -353,14 +354,12 @@ impl TurnSink {
         // （`tests/server_chat.rs::concurrent_turns_on_the_same_session_are_written_indivisibly`
         // が 6/6 で赤にした変異）。
         // **返答の行にだけ出どころを書く**（利用者の行は `NULL` / ADR-0070 §決定1）。
+        // **引き直しの回数はここで入れる**（送った後でしか分からない / ADR-0073 §決定2）。非ストリーミングも中継も
+        // この関数を通るので、両方の経路で同じ値が入る（`tests/server_empty_retry.rs` の `saved_empty_retries`）。
+        let origin = self.origin.stored(retry.retries());
         match self
             .store
-            .append_turn_with_origin(
-                self.session_id,
-                &turn.user,
-                &turn.reply,
-                self.origin.stored(),
-            )
+            .append_turn_with_origin(self.session_id, &turn.user, &turn.reply, origin.as_deref())
             .await
         {
             // **保存に成功した直後にだけ、記憶抽出を走らせる**（ADR-0021 §6）。
