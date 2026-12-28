@@ -205,7 +205,7 @@
    * **`key` は回を見分ける番号**（送った順に増える / 作業単位 A-29b）。返答の印の範囲を決めるのに使い
    * （`sentTarget`）、並べるときの鍵にもする。**鍵にするのは、部品が隣の回へずれないため** —— 部品は作られたときの
    * 回を覚えるので、位置で並べると、前の回を落として後の回が詰まったときに、後の回の返答の下に前の回の部品が残る。
-   * **その経路はある:** `reloadLanded` が読み直しを待つ間も送れて、読み直しが返ると `turns.splice` で前の回の往復が
+   * **その経路はある:** `reloadLanded` が読み直しを待つ間も送れて、読み直しが返ると前の回の往復が
    * 落ち、その後に送った回が詰まる。**位置へ戻しても、いまのテストはどれも赤にならない**（A-29b の変異検査で実測）。
    * ずれて残った部品が**まだ番号を引き当てていなければ**、`turns` から消えた回の鍵で範囲を問い、`boundsAmong` が
    * それに決めさせない（`of: 0`）ので、取り違えない。**この2つは互いを隠す。** 引き当て済みの部品がずれた場合は、
@@ -800,13 +800,22 @@
    * 届かなかった回は保存されていないので、「保存されていません」の注記ごと残す。
    *
    * **読み直しに失敗したら何も落とさない**（落とすと、送った回が画面から消えるだけになる）。
+   *
+   * **落とすのは、読み直しを始めた時点で、その会話に保存まで届いていた回のすべて**（B-89）。着地した回だけを
+   * 落とすと、前の読み直しが失敗した・次の読み直しに追い越されたときに、前の回が過去の下に二重に残る。
+   * 始めた後に送った回は、読み直した中に入っているとは限らないので残す（いまは、その回が保存まで届くと次の
+   * 読み直しがこの読み直しを追い越すので、集めるのを後にしても結果は同じ。テストでは見分けられない）。
    */
   async function reloadLanded(
     character: string,
     sessionId: number,
-    turnIndex: number,
     persisted: boolean,
   ): Promise<void> {
+    const reread = new Set(
+      sentEntries()
+        .filter((entry) => entry.sessionId === sessionId)
+        .map((entry) => entry.key),
+    );
     const ticket = ++historyTicket;
     historyLoading = true;
     historyError = null;
@@ -820,13 +829,11 @@
       historyNotice = persisted
         ? `返事は、表示していた会話とは別の会話（${model}）に保存されました。その会話を読み直しました。`
         : `送り先が、表示していた会話とは別の会話（${model}）になりました。その会話を読み直しました。`;
-      if (
-        persisted &&
-        turns[turnIndex - 1]?.role === "user" &&
-        turns[turnIndex]?.role === "assistant"
-      ) {
-        turns.splice(turnIndex - 1, 2);
-      }
+      // 発言は、返答のすぐ前の1件（`deliver` が2件を続けて積む）。
+      turns = turns.filter((turn, at) => {
+        const reply = turn.role === "user" ? turns[at + 1] : turn;
+        return reply === undefined || !reread.has(reply.key);
+      });
     } catch (error) {
       historyFailed(error, ticket);
     } finally {
@@ -884,22 +891,24 @@
     }
 
     turns.push({ key: ++turnKeys, role: "user", text });
-    // **返答の印のために、送る前に見えていた会話の最後の番号を残す**（作業単位 A-29b / `replyMarks.ts` の `boundsAmong`）。
-    const index =
-      turns.push({
-        key: ++turnKeys,
-        role: "assistant",
-        raw: "",
-        outcome: null,
-        character,
-        emptyRetries: null,
-        userText: text,
-        sessionId: null,
-        messageId: null,
-        seen: history === null ? null : seenOf(history.sessionId, history.messages),
-      }) - 1;
-    /** この回の返答の `key`（位置は `reloadLanded` の `splice` でずれうるので、後から引くときはこちらで引く）。 */
-    const replyKey = turnKeys;
+    /**
+     * この回の返答の `key`。**書く先は毎回これで引く**（`replyOf`）。位置を覚えておくと、この回の途中で
+     * `reloadLanded` が前の回を落としたときに、差分も結末もどこにも書かれない（B-89）。
+     */
+    const replyKey = ++turnKeys;
+    turns.push({
+      key: replyKey,
+      role: "assistant",
+      raw: "",
+      outcome: null,
+      character,
+      emptyRetries: null,
+      userText: text,
+      sessionId: null,
+      messageId: null,
+      // **返答の印のために、送る前に見えていた会話の最後の番号を残す**（作業単位 A-29b / `replyMarks.ts` の `boundsAmong`）。
+      seen: history === null ? null : seenOf(history.sessionId, history.messages),
+    });
 
     controller = new AbortController();
     startedAt = Date.now();
@@ -915,8 +924,8 @@
       text,
       {
         onDelta: (delta) => {
-          const turn = turns[index];
-          if (turn?.role === "assistant") {
+          const turn = replyOf(replyKey);
+          if (turn !== undefined) {
             turn.raw += delta;
           }
         },
@@ -936,8 +945,8 @@
             const landedId = sessionIdOf(character, landed);
             // **この回の返答が保存される会話**（印を付けるときに読む / 作業単位 A-29b）。
             // 別のキャラクターを名乗った回（下）は残さない —— どこに保存されたか分からない。
-            const turn = turns[index];
-            if (turn?.role === "assistant") {
+            const turn = replyOf(replyKey);
+            if (turn !== undefined) {
               turn.sessionId = landedId;
             }
             if (history !== null && landedId !== null) {
@@ -950,8 +959,8 @@
             return;
           }
           // **この回の返答がどの会話に保存されたかは、もう言えない**（印を付けさせない / 作業単位 A-29b）。
-          const turn = turns[index];
-          if (turn?.role === "assistant") {
+          const turn = replyOf(replyKey);
+          if (turn !== undefined) {
             turn.sessionId = null;
           }
           // **積み上げない。** いちばん新しい着地について1本だけ言う。
@@ -964,8 +973,8 @@
       controller.signal,
     );
 
-    const turn = turns[index];
-    if (turn?.role === "assistant") {
+    const turn = replyOf(replyKey);
+    if (turn !== undefined) {
       turn.outcome = outcome;
     }
     startedAt = null;
@@ -975,9 +984,8 @@
     if (isPersisted(outcome)) {
       persistedTurns += 1;
       // **空のまま保存された回だけ、自動の引き直しの回数を読みに行く**（`lookUpEmptyRetries` の doc）。
-      const saved = turns.find((candidate) => candidate.key === replyKey);
-      if (saved?.role === "assistant" && saved.sessionId !== null && isEmptyReply(saved.raw)) {
-        void lookUpEmptyRetries(replyKey, character, saved.sessionId);
+      if (turn !== undefined && turn.sessionId !== null && isEmptyReply(turn.raw)) {
+        void lookUpEmptyRetries(replyKey, character, turn.sessionId);
       }
     }
 
@@ -991,8 +999,14 @@
     }
 
     if (landedElsewhere !== null) {
-      void reloadLanded(character, landedElsewhere, index, isPersisted(outcome));
+      void reloadLanded(character, landedElsewhere, isPersisted(outcome));
     }
+  }
+
+  /** **この画面で送った回の返答を `key` で引く。** 落とした・畳んだ回なら `undefined`。 */
+  function replyOf(key: number): Extract<Turn, { role: "assistant" }> | undefined {
+    const turn = turns.find((candidate) => candidate.key === key);
+    return turn?.role === "assistant" ? turn : undefined;
   }
 
   /**
@@ -1052,8 +1066,8 @@
    * 過去のやり取りとして読み直せば、出どころから出る。
    */
   async function lookUpEmptyRetries(key: number, character: string, sessionId: number): Promise<void> {
-    const sentTurn = turns.find((turn) => turn.key === key);
-    if (sentTurn?.role !== "assistant") {
+    const sentTurn = replyOf(key);
+    if (sentTurn === undefined) {
       return;
     }
     const sent = { userText: sentTurn.userText, raw: sentTurn.raw };
@@ -1067,8 +1081,8 @@
         return;
       }
       const found = locateReply(page.messages, sent, bounds);
-      const turn = turns.find((candidate) => candidate.key === key);
-      if (found.kind === "found" && turn?.role === "assistant") {
+      const turn = replyOf(key);
+      if (found.kind === "found" && turn !== undefined) {
         turn.emptyRetries = emptyRetriesOf(found.message.origin);
       }
     } catch {
