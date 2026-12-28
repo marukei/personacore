@@ -42,6 +42,7 @@
 use super::empty_retry::EmptyRetry;
 use super::extract::Extraction;
 use super::reply_origin::TurnOrigin;
+use super::trial::gate::ReplyGuard;
 use crate::domain::{
     NewMessage, Role, SessionId, StatAlloc, fold_runaway_repetition, strip_leaked_thinking,
 };
@@ -281,6 +282,14 @@ pub(super) struct TurnSink {
     /// **送る相手を決めた時点で組んだもの**（`chat`）。保存するときに上流を読み直さない（§決定4）。
     /// 組めなかった回は中身が空で、返答の行の `origin` は `NULL`（往復は保存する / §決定5）。
     origin: TurnOrigin,
+    /// **会話の返答の印**（ADR-0074 §決定4 / 作業単位 A-19a = marukei/personacore#110 / `super::trial::gate`）。
+    ///
+    /// **読まない。持つだけ** —— この保存先が落ちるときに外れる。保存先は往復を保存して裏方を起こした
+    /// （[`Self::persist`] の `extraction.start`）後に落ちるので、「返答が終わったのに裏方がまだ始まっていない」
+    /// 隙に短い試験が割り込めない。中継では中継のストリームが保存先を持つので、接続が切れたときも外れる。
+    ///
+    /// **`Option` にしない**（`extraction` と同じ理由 —— 経路ごとに渡し忘れられる形にしない）。
+    _reply: ReplyGuard,
 }
 
 impl TurnSink {
@@ -292,8 +301,10 @@ impl TurnSink {
         stats: Vec<StatAlloc>,
         extraction: Extraction,
         origin: TurnOrigin,
+        reply: ReplyGuard,
     ) -> Self {
         Self {
+            _reply: reply,
             store,
             session_id,
             user_message: user_message.to_owned(),

@@ -201,7 +201,7 @@ itself. It is served with `--no-ui` too, because it is part of the API, not of t
 carries the API version:
 
 ```
-x-personacore-api-version: 1.16
+x-personacore-api-version: 1.17
 ```
 
 That includes errors, 404 and 405 responses, the event stream and `/openapi.json`.
@@ -704,6 +704,9 @@ rest of the conversation reads as usual.
 | `GET /admin/upstream/profiles` | The saved upstream profiles (`upstreams.json`) |
 | `PUT /admin/upstream/profiles/{name}` | Create or replace one profile; allowed only when the profiles live in the default place |
 | `POST /admin/upstream/profile` | Switch to a saved profile while running, by name |
+| `POST /admin/upstream/trial` | Start a short check of the selected upstreams (see [A short check of the upstreams](#a-short-check-of-the-upstreams)) |
+| `GET /admin/upstream/trial` | The running check, or the last one |
+| `DELETE /admin/upstream/trial` | Stop the running check |
 
 A profile describes an upstream: where it listens, which model it serves, and optionally
 how personacore should start it (for example `llama serve` with a model file).
@@ -944,6 +947,85 @@ the API can make personacore run a program of its choosing; see
 [Security model](#security-model-local-only-no-authentication). The switch request
 itself carries only a profile name.
 
+### A short check of the upstreams
+
+`POST /admin/upstream/trial` (no request body) runs a short check of the two upstreams
+that are selected now, and answers 202 at once; the check runs on without the request.
+It sends a made-up character and conversation, never your characters, conversations or
+memories, and writes nothing to the database:
+
+- **Chat side:** four turns with `reasoning_effort` `"none"`, then the same four turns
+  with `"low"`, streamed, built the same way as a chat request (the same prompt assembly,
+  reply reserve and samplers). The end-token adjustment of long conversations
+  ([ADR-0066](../adr/0066-the-end-token-is-lowered-once-a-session-has-shrunk.md)) is not
+  applied, and an empty reply is not asked again. It records, for each turn, whether the
+  reply was empty, was cut at the reply reserve, or leaked thinking, plus the generated
+  token count (when the upstream reports it) and the time to the first character. A turn
+  whose request to the upstream failed has `failed: true`; a turn whose request did not
+  fit the chat budget has `over_budget: true` and was never sent. Either ends the chat
+  side.
+- **Background side:** memory extraction on three fixed exchanges, twice each, with the
+  same request and parser as real extraction. It records whether each run was cut and
+  whether the fact the user mentioned was picked up. A failed run ends the background side.
+
+`GET /admin/upstream/trial` returns `{"trial": null}` before the first check, or the
+running or last check:
+
+| Field | Meaning |
+|---|---|
+| `state` | `running`, `finished` or `stopped` |
+| `stopped_by` | `null` unless stopped. `reply` (a chat request came), `switch` (a switch started changing an upstream), `requested` (`DELETE`), `shutdown` (the server stopped) or `interrupted` (the check ended without recording its end; this is not expected to happen) |
+| `stage` | `conversation` (the chat side), `extraction` (the background side) or `done`. A stopped check keeps the stage it stopped in |
+| `done`, `total` | How many turns and runs are done, out of 14 |
+| `main`, `sub` | The model names and limits it ran with |
+| `conversation` | Every turn, including the reply itself |
+| `extraction.state` | `pending` (not started), `running`, `tested` (every run was sent) or `untested` (it could not run to the end) |
+| `extraction.untested_because` | `null` unless `untested`. `unavailable` (the background upstream could not answer when the check started; nothing was sent), `over_window` (a request did not fit the background upstream's context) or `failed` (a request to it failed). Runs done before that are kept |
+| `extraction.runs` | Every run, including the reply itself |
+| `findings` | Once `finished`: each with a `kind` (below) and a sentence to show as it is. Empty otherwise |
+| `candidates` | Once `finished`: `response_tokens` and `reasoning_effort` values to write in the profile yourself, or `null` |
+
+| `findings[].kind` | Meaning |
+|---|---|
+| `body_failed` | A request to the chat upstream failed, so the chat side ended there |
+| `request_over_budget` | A chat request did not fit the context and reply reserve, so the chat side ended there. Nothing was sent; it is not the upstream's fault |
+| `response_tokens` | A reply was cut, or three times the largest generated count is above the reply reserve. Comes with a candidate, or with the reason there is none |
+| `reasoning_effort` | Only one of `none` and `low` had an empty, cut or leaking reply, and the profile has the other one. The candidate is the one without trouble |
+| `reasoning_effort_kept` | Only one of `none` and `low` had trouble, and the profile already has the one without trouble. Keep it as it is |
+| `reply_trouble` | Both `none` and `low` had an empty or leaking reply. Changing the effort is not expected to help |
+| `memory_at_risk` | A memory extraction run was cut at its limit |
+| `memory_missed` | A run that was not cut still missed the fact the user mentioned (runs that were cut are counted only by `memory_at_risk`) |
+| `memory_untested` | The background side could not run to the end (see `extraction.untested_because`) |
+| `nothing_found` | None of the above. A short check cannot say a long conversation will be fine |
+
+The check never changes a profile. The result is kept in memory only: it is gone after a
+restart, and discarded by a switch that touches either upstream, including a switch that
+changes only the sampling values of a side. Only a switch that changes nothing at all keeps
+it.
+
+`DELETE /admin/upstream/trial` stops the running check, waits until it has stopped, and
+returns what it got so far. When nothing is running it returns the last result with 200.
+
+Chat always comes first. A chat request that passes input validation (a known character
+and session, an acceptable `max_tokens`) stops a running check (`stopped_by: "reply"`),
+waits until it has stopped, then is sent to the upstream and answers as usual. A request
+refused by input validation leaves the check alone; one refused later (for example because
+the prompt does not fit the budget) has already stopped it. A switch stops the check once
+the switch starts changing an upstream. Whoever comes while a stopped check is still
+finishing (a chat request, a switch, another `DELETE`) waits for it too. The check itself
+is never queued:
+
+| When | Refusal |
+|---|---|
+| Another check is running, or a stopped one is still finishing | 409 `upstream_trial_in_progress` |
+| A chat reply is being made | 409 `upstream_trial_reply_in_progress` |
+| Background work (memory extraction, drift) is running | 409 `upstream_trial_background_busy` |
+| A switch is running | 409 `upstream_trial_switch_in_progress` |
+| The chat upstream cannot answer yet (`launch.state` is not `external` or `ready`) | 409 `upstream_trial_body_unavailable` |
+| The server is shutting down | 409 `upstream_trial_shutting_down` |
+
+Nothing is sent to an upstream for a refused check. Ask again when the reason has passed.
+
 ## The listening port
 
 | Route | Purpose |
@@ -1048,7 +1130,7 @@ header.
 
 ## Versioning and compatibility
 
-The current API version is `1.16`.
+The current API version is `1.17`.
 
 The API version is kept separately from the application version and is stated in the
 OpenAPI document (`info.version`) and in the `X-Personacore-Api-Version` header. The
@@ -1084,6 +1166,14 @@ segment (such as `v1`) into the paths under `/admin`.
   working; requests that reached personacore some other way (for example through another
   host name) may start to be refused within `1.x`. The `Host` / `Origin` checks were added
   this way.
+
+Changes in `1.17` (from `1.16`): new routes `POST`, `GET` and `DELETE /admin/upstream/trial`
+that run, report and stop a short check of the selected upstreams (see
+[A short check of the upstreams](#a-short-check-of-the-upstreams)). The new refusals are
+409 `upstream_trial_in_progress`, `upstream_trial_reply_in_progress`,
+`upstream_trial_background_busy`, `upstream_trial_switch_in_progress`,
+`upstream_trial_body_unavailable` and `upstream_trial_shutting_down`. Chat requests are refused for no new reason: a chat
+request stops a running check. No other route changed.
 
 Changes in `1.16` (from `1.15`): a new mark kind, `empty_reply` (last in the list; see
 [Marks on replies](#marks-on-replies)), and a new field, `empty_retries`, in each reply's

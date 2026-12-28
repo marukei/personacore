@@ -1200,6 +1200,82 @@ impl ApiError {
         }
     }
 
+    /// **ほかの「短く試す」が走っている**（ADR-0074 §決定4 / 作業単位 A-19a = marukei/personacore#110）。
+    ///
+    /// **止めた試験がまだ落ち切っていないときも、これ**（前の試験と重ねない / `trial::gate` の doc）。
+    ///
+    /// **列に並べない**（頼み直すほうが分かりやすい / §却下した選択肢）。6つの 409 は `code` で分ける。
+    #[must_use]
+    pub const fn upstream_trial_in_progress() -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message: "上流の短い試験がもう走っています。終わってから頼んでください",
+            kind: "invalid_request_error",
+            code: Some("upstream_trial_in_progress"),
+        }
+    }
+
+    /// **会話の返答を作っているので、短い試験を始めない**（ADR-0074 §決定4 —— 会話を優先する）。
+    #[must_use]
+    pub const fn upstream_trial_reply_in_progress() -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message: "会話の返答を作っています。返答が終わってから頼んでください",
+            kind: "invalid_request_error",
+            code: Some("upstream_trial_reply_in_progress"),
+        }
+    }
+
+    /// **裏方（記憶の抽出など）が走っているので、短い試験を始めない**（ADR-0074 §決定4）。
+    #[must_use]
+    pub const fn upstream_trial_background_busy() -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message: "会話の後の裏方の処理（記憶の抽出など）が走っています。終わってから頼んでください",
+            kind: "invalid_request_error",
+            code: Some("upstream_trial_background_busy"),
+        }
+    }
+
+    /// **上流を差し替えているので、短い試験を始めない**（ADR-0074 §決定4）。
+    ///
+    /// **`upstream_switch_in_progress` と潰さない** —— あちらは差し替えの口の断りで、こちらは試験の口の断り。
+    #[must_use]
+    pub const fn upstream_trial_switch_in_progress() -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message: "上流を差し替えています。差し替えが終わってから頼んでください",
+            kind: "invalid_request_error",
+            code: Some("upstream_trial_switch_in_progress"),
+        }
+    }
+
+    /// **本文の面が答えられる状態ではないので、短い試験を始めない**（ADR-0074 §決定1）。
+    ///
+    /// 起こしていない・載せている最中・起こせなかった・止めた面。**待てば通るとは限らない**（起こすのは利用者）。
+    #[must_use]
+    pub const fn upstream_trial_body_unavailable() -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message: "本文の上流がまだ答えられる状態ではありません。上流を起こして準備が済んでから頼んでください",
+            kind: "invalid_request_error",
+            code: Some("upstream_trial_body_unavailable"),
+        }
+    }
+
+    /// **サーバの終了処理に入ったので、短い試験を始めない**（ADR-0074 / 作業単位 A-19a）。
+    ///
+    /// **`upstream_trial_in_progress` と潰さない** —— 走っている試験は無い。待っても通らない（起こし直すまで）。
+    #[must_use]
+    pub const fn upstream_trial_shutting_down() -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message: "サーバを止めているところなので、上流の短い試験は始められません。サーバを起こし直してから頼んでください",
+            kind: "invalid_request_error",
+            code: Some("upstream_trial_shutting_down"),
+        }
+    }
+
     /// **この起動は上流を差し替えられない**（プロファイルの置き場所か照会先を持たない）。
     ///
     /// **`upstream_switch_in_progress` と潰さない** —— あちらは待てば通り、こちらは永久に通らない。
@@ -1773,6 +1849,12 @@ pub fn error_catalog() -> Vec<(&'static str, ErrorShape)> {
     entry!(upstream_unauthorized);
     entry!(upstream_key_not_approved);
     entry!(upstream_switch_in_progress);
+    entry!(upstream_trial_in_progress);
+    entry!(upstream_trial_reply_in_progress);
+    entry!(upstream_trial_background_busy);
+    entry!(upstream_trial_switch_in_progress);
+    entry!(upstream_trial_body_unavailable);
+    entry!(upstream_trial_shutting_down);
     entry!(upstream_switch_unavailable);
     entry!(upstream_profile_not_found);
     entry!(upstream_profiles_unreadable);
@@ -2067,6 +2149,51 @@ mod tests {
             ApiError::agreement_not_found().status(),
             StatusCode::NOT_FOUND
         );
+    }
+
+    /// **短い試験の6つの 409 は、互いにも、差し替えの「進行中」とも区別でき、どれも 409**
+    /// （ADR-0074 §決定7 / 作業単位 A-19a = marukei/personacore#110）。
+    ///
+    /// 文面はどれも「〜してから頼んで」に当たる案内を持つ（本文の上流は「起こして準備が済んでから」、
+    /// 終了処理は「起こし直してから」）。
+    #[test]
+    fn upstream_trial_refusals_are_all_distinguishable() {
+        let trial = [
+            ApiError::upstream_trial_in_progress(),
+            ApiError::upstream_trial_reply_in_progress(),
+            ApiError::upstream_trial_background_busy(),
+            ApiError::upstream_trial_switch_in_progress(),
+            ApiError::upstream_trial_body_unavailable(),
+            ApiError::upstream_trial_shutting_down(),
+        ];
+        let codes: Vec<Option<&str>> = trial.iter().map(|error| error.code).collect();
+        assert_eq!(
+            codes,
+            vec![
+                Some("upstream_trial_in_progress"),
+                Some("upstream_trial_reply_in_progress"),
+                Some("upstream_trial_background_busy"),
+                Some("upstream_trial_switch_in_progress"),
+                Some("upstream_trial_body_unavailable"),
+                Some("upstream_trial_shutting_down"),
+            ]
+        );
+        let others = [
+            ApiError::upstream_switch_in_progress(),
+            ApiError::upstream_unavailable(),
+        ];
+        for (i, left) in trial.iter().enumerate() {
+            assert_eq!(left.status(), StatusCode::CONFLICT);
+            assert!(
+                left.message.ends_with("頼んでください"),
+                "案内が無い: {}",
+                left.message
+            );
+            for right in trial[i + 1..].iter().chain(others.iter()) {
+                assert_ne!(left.message, right.message);
+                assert_ne!(left.code, right.code);
+            }
+        }
     }
 
     /// **差し替えの拒否は、互いにも、他の管理 API の拒否とも区別できる**（作業単位 F-4b-2）。

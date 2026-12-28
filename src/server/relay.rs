@@ -929,11 +929,17 @@ mod tests {
     use crate::server::extract::Extraction;
     use crate::server::reply_origin::TurnOrigin;
     use crate::server::seal::TurnSeal;
+    use crate::server::trial::gate::{ReplyGuard, TrialGate};
     use crate::store::Store;
     use crate::testlog::{
         VERBOSE_FILTER, captured_under_default_filter, captured_with_filter, has_field,
         line_containing,
     };
+
+    /// **返答の印**（`TurnSink` が持つ / 作業単位 A-19a）。中継の単体テストは試験を走らせないので、使い捨ての器から取る。
+    fn reply_guard_for_tests() -> ReplyGuard {
+        Arc::new(TrialGate::default()).begin_reply().0
+    }
 
     /// 上界が破れた側のログの手掛かり。**全文一致にしないこと。**
     const UPPER_BOUND_MARKER: &str = "上界が破れ";
@@ -1105,6 +1111,7 @@ mod tests {
                         Vec::new(),
                         Extraction::quiet_for_tests(store.clone()),
                         TurnOrigin::default(),
+                        reply_guard_for_tests(),
                     ),
                     // **本番の入口と同じ初期値。** この helper の上流は
                     // 待たずに次を返すので、無通信の報告は最後まで出ない。
@@ -1863,6 +1870,7 @@ mod tests {
             Vec::new(),
             Extraction::quiet_for_tests(store.clone()),
             TurnOrigin::default(),
+            reply_guard_for_tests(),
         );
 
         let output = captured_with_filter(PERSIST_ORDER_FILTER, || {
@@ -2170,6 +2178,7 @@ mod tests {
                     Vec::new(),
                     Extraction::quiet_for_tests(store.clone()),
                     TurnOrigin::default(),
+                    reply_guard_for_tests(),
                 ),
                 redo,
             );

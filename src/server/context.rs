@@ -858,6 +858,17 @@ impl SharedBudget {
         (held.budget.value, held.body)
     }
 
+    /// **[`Self::turn`] と同じ1回の読みで、窓も返す**（短い試験 / ADR-0074 §決定3 / 作業単位 A-19a）。
+    ///
+    /// 3つ目は**分かっている窓**で、落とし所の窓で組んだ予算なら `None`（[`Held::fallback_window`]）。
+    /// 予算と窓を別々に読むと、間に入った切り替えで「切り替え前の予算と切り替え後の窓」が並びうる。
+    pub(in crate::server) fn turn_with_window(&self) -> (TokenBudget, BodyFace, Option<u32>) {
+        let held = self.read();
+        let budget = held.budget;
+        let window = (!budget.fallback_window).then(|| budget.value.context_tokens());
+        (budget.value, held.body, window)
+    }
+
     /// **起動で決めた本文の面の値を入れる**（[`PendingRefresh::with_body`] だけが呼ぶ。予算は触らない）。
     fn set_body(&self, body: BodyFace) {
         self.0.write().unwrap_or_else(PoisonError::into_inner).body = body;
