@@ -443,6 +443,7 @@ pnpm test
 | `src/lib/attributesEdit.ts` | **置き換えの組み立て・要約の数・拒否の読み分け**。I/O を持たない（上限と `code` は写し。上記） |
 | `src/lib/UpstreamPanel.svelte` | **上流について観測できたこと**（`GET /admin/upstream`。**読むだけ**。下記） |
 | `src/lib/upstream.ts` | **観測を表の行に組む**（帰属を1箇所で決める）。I/O を持たない |
+| `src/lib/UpstreamTrial.svelte` / `src/lib/upstreamTrial.ts` | **上流モデルの画面の「上流を短く試す」**（`POST` / `GET` / `DELETE /admin/upstream/trial`。走っている間だけ読み直し、候補は文字で示すだけで書かない / 作業単位 A-19）。判断と文は `.ts` に置き、I/O を持たない |
 | `src/lib/SettingsPanel.svelte` | **「設定」の画面**（待ち受けのポートの、いま・保存・次の起動。`GET /admin/server` ＋ `PUT /admin/server/port` / 作業単位 F-12b） |
 | `src/lib/serverSettings.ts` | **「設定」の画面の行・断り書き・保存の後の文・失敗の読み分け**。I/O を持たない（`code` は写し。範囲の判定はサーバ） |
 | `src/App.svelte` | ナビゲーションと、いまの画面の切り替え |

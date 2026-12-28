@@ -283,6 +283,9 @@ function stubFetch(): void {
       reply = upstreamReplies.shift() ?? ok(upstreamDefault);
     } else if (method === "GET" && url === "/admin/upstream/profiles") {
       reply = listingReplies.shift() ?? ok(listing());
+    } else if (method === "GET" && url === "/admin/upstream/trial") {
+      // **短く試した前の結果**（作業単位 A-19）。**この測定は試していない**（中身の測定は `upstream-trial-view.test.ts`）。
+      reply = ok({ trial: null });
     } else if (method === "POST" && url === "/admin/upstream/profile") {
       reply = onSwitch(body);
     } else if (method === "PUT" && url.startsWith("/admin/upstream/profiles/")) {
@@ -513,11 +516,13 @@ afterEach(() => {
 // ----------------------------------------------------------------------
 
 describe("一覧", () => {
+  // **作業単位 A-19 で、短く試した前の結果の読みが1つ並んだ**（同じ画面の「上流を短く試す」の節 / `UpstreamTrial.svelte`）。
   it("観測と書いたプロファイルを1回ずつ読む", async () => {
     const view = await open();
     expect(sent.map((s) => `${s.method} ${s.url}`).sort()).toEqual([
       "GET /admin/upstream",
       "GET /admin/upstream/profiles",
+      "GET /admin/upstream/trial",
     ]);
     await unmount(view, { outro: false });
   });

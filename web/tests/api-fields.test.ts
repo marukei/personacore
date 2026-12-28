@@ -33,6 +33,8 @@
  * > **⚠ `WrittenFace` はかつて応答と依頼の両方の向きを持っていた**（`PROFILE_EDITOR_BOTH_WAYS` /
  * > `rustFieldsAs` で応答の向きを名乗って読んでいた）。**作業単位 P-2a で依頼の型
  * > `WrittenFaceRequest` を分けた**ので、いまは両方とも1つの向きしか持たない。
+ * >
+ * > **作業単位 A-19 で `src/server/trial/view.rs` にも届かせた**（上流を短く試した結果）。一覧は `TRIAL_MIRRORED`。
  *
  * **欄を選んでいない。選んだのは構造体である。**
  * 「配列だけ」「値を出す欄だけ」と選ぶと、**選ばなかった欄が
@@ -286,6 +288,25 @@ const REPLY_ORIGIN_MIRRORED = [
   "ReplyOriginEndTokenBias",
 ] as const;
 
+/**
+ * **写し元が `src/server/trial/view.rs` のもの**（作業単位 A-19 = marukei/personacore#37 / `GET` / `POST` / `DELETE /admin/upstream/trial`）。
+ *
+ * **ずれると、短く試した結果が「読めない形」として出る**（画面は欄が欠けた応答を結果として描かない /
+ * `upstreamTrial.ts` の `readTrial`）。**10 個とも `Serialize` だけ**を持つ応答の型。
+ */
+const TRIAL_MIRRORED = [
+  "TrialReport",
+  "TrialView",
+  "TrialMainView",
+  "TrialSubView",
+  "TrialArmView",
+  "TrialTurnView",
+  "TrialExtractionView",
+  "TrialRunView",
+  "TrialFindingView",
+  "TrialCandidatesView",
+] as const;
+
 /** `api.ts` にあるが、写し元が `admin.rs` ではないもの。 */
 const FE_ONLY = ["ErrorBody", "ApiErrorDetail"] as const;
 
@@ -336,6 +357,11 @@ const UPSTREAMS_RS = readFileSync(
 
 const REPLY_ORIGIN_RS = readFileSync(
   fileURLToPath(new URL("../../src/server/reply_origin.rs", import.meta.url)),
+  "utf8",
+);
+
+const TRIAL_VIEW_RS = readFileSync(
+  fileURLToPath(new URL("../../src/server/trial/view.rs", import.meta.url)),
   "utf8",
 );
 
@@ -390,6 +416,7 @@ describe("欄名は写し元と一致する", () => {
         ...SWITCH_MIRRORED,
         ...LISTENING_PORT_MIRRORED,
         ...REPLY_ORIGIN_MIRRORED,
+        ...TRIAL_MIRRORED,
         ...FE_ONLY,
         ...SAMPLING_KEYS_MIRRORED,
       ]),
@@ -482,6 +509,36 @@ describe("返答の出どころの欄名は写し元と一致する（`reply_ori
     expect(new Set(rustStructNamesOf(REPLY_ORIGIN_RS))).toEqual(
       new Set<string>(REPLY_ORIGIN_MIRRORED),
     );
+  });
+});
+
+/**
+ * **上流を短く試した結果の欄名も写しである**（作業単位 A-19 = marukei/personacore#37 / `src/server/trial/view.rs`）。
+ *
+ * **走査は同じ関数**（`./support/rust-wire`）。広げたのはこの1ファイルだけ。
+ * **応答の `Option<…>` は `null` として必ず載る**ので、`api.ts` 側は `T | null` で `?` を付けない
+ * （`stopped_by` / `context_tokens` / 候補の2つ など）。
+ */
+describe("上流を短く試した結果の欄名は写し元と一致する（`trial/view.rs`）", () => {
+  it.each(TRIAL_MIRRORED)("`%s` の欄が `trial/view.rs` と一致する", (name) => {
+    expect(labelsOf(tsFieldsOf(API_TS, name))).toEqual(
+      labelsOf(rustFieldsOf(TRIAL_VIEW_RS, name)),
+    );
+  });
+
+  /** **一覧が痩せたら赤くなる。** `view.rs` に応答の型が増えた日に、写すかを必ず1回通る。 */
+  it("`trial/view.rs` の `serde` を通る構造体を1つ残らず分類してある", () => {
+    expect(new Set(rustStructNamesOf(TRIAL_VIEW_RS))).toEqual(
+      new Set<string>(TRIAL_MIRRORED),
+    );
+  });
+
+  /** **対照: `view.rs` を、ほかの `.rs` とは別のファイルとして読んでいる。** */
+  it("対照: `trial/view.rs` と `upstream.rs` は別のファイルとして読んでいる", () => {
+    expect(rustFieldsOf(TRIAL_VIEW_RS, "TrialTurnView").length).toBeGreaterThan(0);
+    expect(() => rustFieldsOf(UPSTREAM_RS, "TrialTurnView")).toThrow();
+    expect(rustFieldsOf(UPSTREAM_RS, "MeasuredView").length).toBeGreaterThan(0);
+    expect(() => rustFieldsOf(TRIAL_VIEW_RS, "MeasuredView")).toThrow();
   });
 });
 

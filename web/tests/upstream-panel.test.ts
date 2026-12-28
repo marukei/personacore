@@ -53,6 +53,9 @@ const UPSTREAM_PATH = "/admin/upstream";
  */
 const PROFILES_PATH = "/admin/upstream/profiles";
 
+/** **短く試した結果の口**（作業単位 A-19）。この画面は開くと前の結果を読む（`UpstreamTrial.svelte`）。 */
+const TRIAL_PATH = "/admin/upstream/trial";
+
 const EMPTY_LISTING: ProfilesView = {
   path: "C:\\Users\\someone\\AppData\\Local\\personacore\\upstreams.json",
   editable: true,
@@ -181,7 +184,8 @@ function stubFetch(): void {
     const url = String(input);
     urls.push(url);
     // **書いたプロファイルの一覧は、常に空で返す**（この測定は観測の節を見る）。
-    const body = url === PROFILES_PATH ? EMPTY_LISTING : responds;
+    // **短く試した前の結果は、常に「まだ試していない」**（作業単位 A-19 / 中身の測定は `upstream-trial-view.test.ts`）。
+    const body = url === PROFILES_PATH ? EMPTY_LISTING : url === TRIAL_PATH ? { trial: null } : responds;
     if (body === null) {
       return Promise.reject(new TypeError("failed to fetch"));
     }
@@ -193,9 +197,9 @@ function stubFetch(): void {
   });
 }
 
-/** 観測の口へ送った読み（**書いたプロファイルの口は除く**）。 */
+/** 観測の口へ送った読み（**書いたプロファイルの口と、短く試した結果の口は除く**）。 */
 function upstreamReads(): string[] {
-  return urls.filter((url) => url !== PROFILES_PATH);
+  return urls.filter((url) => url !== PROFILES_PATH && url !== TRIAL_PATH);
 }
 
 /**
@@ -279,8 +283,9 @@ describe("上流の観測を出す", () => {
       expect(urls).toContain(PROFILES_PATH);
     });
     expect(upstreamReads()).toEqual([UPSTREAM_PATH]);
-    // **ほかに読むのは、書いたプロファイルの一覧だけ**（作業単位 F-4b-3）。
-    expect(urls.filter((url) => url !== UPSTREAM_PATH)).toEqual([PROFILES_PATH]);
+    // **ほかに読むのは、書いたプロファイルの一覧**（作業単位 F-4b-3）**と、短く試した前の結果**（作業単位 A-19）**だけ。**
+    await vi.waitFor(() => expect(urls).toContain(TRIAL_PATH));
+    expect(urls.filter((url) => url !== UPSTREAM_PATH).sort()).toEqual([PROFILES_PATH, TRIAL_PATH]);
     await unmount(view, { outro: false });
   });
 
@@ -516,10 +521,11 @@ describe("上流プロファイルの見本（作業単位 F-4c）", () => {
     expect(
       (notice as Element).querySelectorAll("button, input, select, textarea, form, a").length,
     ).toBe(0);
-    // **書いた節の外に在るのは「いま確かめる」だけ**（作業単位 B-66 で足した。一言は何も足さない）。
+    // **書いた節の外に在るのは「いま確かめる」と、試験の「短く試す」「止める」だけ**（作業単位 B-66 と A-19 で足した。
+    // 一言は何も足さない）。
     expect(
       controlsOutsideWritten().map((element) => `${element.tagName}:${flat(element)}`),
-    ).toEqual(["BUTTON:いま確かめる"]);
+    ).toEqual(["BUTTON:いま確かめる", "BUTTON:短く試す", "BUTTON:止める"]);
 
     await unmount(view, { outro: false });
   });
@@ -600,36 +606,40 @@ describe("書いたプロファイルの節の外は読むだけ", () => {
    * > 「読めたときに、書いた節の外に押せるもの・入力欄・選択肢が1つも無い」で、`[]` を見ていた。
    * > **いまは「いま確かめる」が1つだけ在る**——上流へ照会を頼むだけで、観測を書き換える操作ではない
    * > （照会の中身は5分ごとと同じ）。それ以外（入力欄・選択肢・別のボタン）が無いことは変えていない。
+   * >
+   * > **⚠ 作業単位 A-19 で「短く試す」「止める」が並んだ**（観測の節の外の「上流を短く試す」の節 / ADR-0074）。
+   * > 作り物の会話で上流を試すだけで、観測もプロファイルも書き換えない。2つはいつも並び、使えない側は押せなくしてある
+   * > （`aria-disabled`）。**題名は、それぞれの状態で観測の節に在るもの（「いま確かめる」「再試行」「起こす」）と、
+   * > 試験の2つの組を言う。** それ以外が無いことは変えていない。
    */
-  it("読めたときに、書いた節の外で押せるのは「いま確かめる」だけ", async () => {
+  it("読めたときに、書いた節の外で押せるのは「いま確かめる」と、試験の「短く試す」「止める」だけ", async () => {
     const { view } = await open();
     await vi.waitFor(() => {
       expect(urls).toContain(PROFILES_PATH);
     });
     expect(
       controlsOutsideWritten().map((element) => `${element.tagName}:${flat(element)}`),
-    ).toEqual(["BUTTON:いま確かめる"]);
+    ).toEqual(["BUTTON:いま確かめる", "BUTTON:短く試す", "BUTTON:止める"]);
     await unmount(view, { outro: false });
   });
 
-  /** **読めなかったときに、書いた節の外で押せるのは「再試行」だけ。** */
-  it("読めなかったときに、書いた節の外で押せるのは「再試行」だけ", async () => {
+  it("読めなかったときに、書いた節の外で押せるのは「再試行」と、試験の「短く試す」「止める」だけ", async () => {
     responds = null;
     const { view } = await open();
     expect(
       controlsOutsideWritten().map((element) => `${element.tagName}:${flat(element)}`),
-    ).toEqual(["BUTTON:再試行"]);
+    ).toEqual(["BUTTON:再試行", "BUTTON:短く試す", "BUTTON:止める"]);
     await unmount(view, { outro: false });
   });
 
   /**
-   * **本文の面を起こしていないときに、書いた節の外で押せるのは「起こす」だけ**（作業単位 F-10b /
-   * ADR-0055 §決定3 —— 状態を言う節で、起こすかを聞く）。**観測を書き換える操作ではない**
+   * **本文の面を起こしていないときに、書いた節の外で押せるのは「起こす」「いま確かめる」と、試験の「短く試す」「止める」だけ**
+   * （作業単位 F-10b / ADR-0055 §決定3 —— 状態を言う節で、起こすかを聞く）。**「起こす」は観測を書き換える操作ではない**
    * （起こすのは、選ばれているプロファイルと同じ名前の差し替え）。
-   * 起こしていない以外の状態では、上の1本目のとおり何も無い（対照）。
+   * 起こしていない以外の状態では、上の1本目のとおり「起こす」は無い（対照）。
    */
-  // **作業単位 B-66 で「いま確かめる」が並んだ**（名前の「だけ」は「起こす」と「いま確かめる」の2つ）。
-  it("本文の面を起こしていないときに、書いた節の外で押せるのは「起こす」だけ", async () => {
+  // **作業単位 B-66 で「いま確かめる」が、A-19 で試験の2つが並んだ**（題名はその組を言う）。
+  it("本文の面を起こしていないときに、書いた節の外で押せるのは「起こす」「いま確かめる」と、試験の「短く試す」「止める」だけ", async () => {
     const waiting = { state: "not_started", since: null, answered_name: null, reason: null, log: null };
     responds = {
       ...REPORT,
@@ -643,7 +653,7 @@ describe("書いたプロファイルの節の外は読むだけ", () => {
     });
     expect(
       controlsOutsideWritten().map((element) => `${element.tagName}:${flat(element)}`),
-    ).toEqual(["BUTTON:いま確かめる", "BUTTON:「beta」を起こす"]);
+    ).toEqual(["BUTTON:いま確かめる", "BUTTON:「beta」を起こす", "BUTTON:短く試す", "BUTTON:止める"]);
     await unmount(view, { outro: false });
   });
 });

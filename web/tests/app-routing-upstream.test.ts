@@ -20,6 +20,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "../src/App.svelte";
 import type { UpstreamReport } from "../src/lib/api";
 import { noProposalsFor } from "./support/no-proposals";
+import { noTrialFor } from "./support/no-trial";
 import { readerInZone } from "./support/zone";
 
 // **画面が `browserZone()` を訊く**（上流の状態の文面の時刻 / Issue origin#40）。
@@ -112,6 +113,11 @@ function stubFetch(): void {
     if (url === "/admin/upstream") {
       return respond(REPORT);
     }
+    // **短く試した前の結果**（作業単位 A-19）。この画面は開くと読む。**この測定は試していない**（`no-trial.ts`）。
+    const trial = noTrialFor(url);
+    if (trial !== null) {
+      return trial;
+    }
     // **書いたプロファイルの一覧**（作業単位 F-4b-3）。この画面は観測と一緒に読む。
     if (url === "/admin/upstream/profiles") {
       return respond({
@@ -171,10 +177,13 @@ it("`#/upstream` は、上流の観測を読んで出す", async () => {
   });
   // **観測と、書いたプロファイルの一覧を1回ずつ**（作業単位 F-4b-3 で後者が増えた）。
   // **`/admin/server` は全部の画面の上のずらしの帯が1回読む**（作業単位 F-11c / `PortShiftNotice.svelte`）。
+  // **短く試した前の結果も1回読む**（作業単位 A-19 / `UpstreamTrial.svelte`）。
+  await vi.waitFor(() => expect(urls).toContain("/admin/upstream/trial"));
   expect([...urls].sort()).toEqual([
     "/admin/server",
     "/admin/upstream",
     "/admin/upstream/profiles",
+    "/admin/upstream/trial",
   ]);
 
   // **中身が、応答のとおりに出ている**（面ごとの列で）。
@@ -186,6 +195,8 @@ it("`#/upstream` は、上流の観測を読んで出す", async () => {
     "main-model-for-tests",
     "sub-model-for-tests",
   ]);
+  // **「上流を短く試す」の節も、この画面に出る**（作業単位 A-19。置き場所の測定は `upstream-panel-trial.test.ts`）。
+  expect([...target.querySelectorAll("h2")].map((h2) => h2.textContent?.trim())).toContain("上流を短く試す");
 
   await unmount(view, { outro: false });
 });
