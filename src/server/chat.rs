@@ -359,6 +359,21 @@ pub(super) async fn chat_completions(
     // プロンプト＋応答が上流のコンテキストを超えうる。応答の余白はどの計画でも元の予算のもの。
     let max_tokens = cap_max_tokens(request.max_tokens, budget.response_tokens());
 
+    // 8a. **返答の印を立て、走っている短い試験を止め、止まったことを待つ**
+    //     （ADR-0074 §決定4 / 作業単位 A-19a = marukei/personacore#110 / `super::trial::gate`）。
+    //
+    //     **上流に1つでも送る前**（下の部品の数え上げも上流へ聞く）、**入力の検証の後**に置く ——
+    //     断られる依頼（知らないキャラクター・しまったキャラクター・知らないセッション・`max_tokens: 0` など）では
+    //     試験を止めない。**会話を断る条件は増やさない**（試験が走っていても、止めて普段どおり返す）。
+    //     待ちに上限は要らない（止めるのは `abort` で、試験のタスクが落ちたらすぐ返る）。
+    //
+    //     **印は保存先（`TurnSink`）へ渡す。** 保存先は往復を保存して裏方を起こした後に落ちる。ここから保存先へ
+    //     渡すまでの失敗（数え上げ・上流が開けない）では、ここの変数が落ちて外れる。
+    let (reply_guard, stopped) = state.trial().begin_reply();
+    if let Some(stopped) = stopped {
+        stopped.wait().await;
+    }
+
     // **世代を先に、写しを後に読む**（`context::SharedUpstream::generation` の doc）。
     // **部品を数えるのも、封をするのも、送るのもこの写し**——2回取ると、間の差し替えで
     // 数えた上流と送った上流が食い違う。
@@ -506,6 +521,7 @@ pub(super) async fn chat_completions(
                 stats,
                 state.extraction(&character),
                 origin,
+                reply_guard,
             ),
             // **空の本文の引き直しに使う、同じ写しと同じ要求**（ADR-0059 §決定3 / 作業単位 A-18b）。
             // 途中で上流が切り替わっても、引き直しは1回目と同じ上流へ送る。
@@ -562,6 +578,7 @@ pub(super) async fn chat_completions(
         stats,
         state.extraction(&character),
         origin,
+        reply_guard,
     )
     // **採用した回の生の出力を保存し、引き直しの記録は分解の行へ**（捨てた回は保存しない）。
     .persist(&completion.content, retry)

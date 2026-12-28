@@ -57,7 +57,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Json;
 use axum::extract::State;
@@ -71,6 +71,7 @@ use super::context::{Candidate, FaceClient};
 use super::error::{ApiError, ErrorBody};
 use super::launch::{Armed, FaceState, LaunchPlan, Supervisor};
 use super::reply_origin::LaunchOrigin;
+use super::trial::gate::TrialGate;
 use super::upstream::UpstreamReport;
 use super::upstreams::{ProfileFace, ProfileLaunch, UpstreamProfile, load_profiles};
 use crate::llm::{ApiKey, Sampling};
@@ -117,6 +118,8 @@ pub(in crate::server) struct Switcher {
     /// **[`Self::supervisor`] とは別の錠にする** —— 読むのは `GET /admin/upstream` で、
     /// 差し替えの最中（子の終了を待つ間）に読みを待たせない。`await` を跨いで持たない。
     selected: Mutex<Option<String>>,
+    /// **会話の返答・差し替え・短い試験の順番の決まり**（`AppState` と同じ1つ / ADR-0074 §決定4 / 作業単位 A-19a）。
+    trial: Arc<TrialGate>,
 }
 
 /// **送るサンプラの行の `occasion`**（切り替えの後 / `context::report_samplers`）。
@@ -139,6 +142,7 @@ impl Switcher {
         remember_to: Option<PathBuf>,
         bind_port: u16,
         selected: Option<String>,
+        trial: Arc<TrialGate>,
     ) -> Self {
         Self {
             supervisor: tokio::sync::Mutex::new(supervisor),
@@ -147,6 +151,7 @@ impl Switcher {
             bind_port,
             closed: AtomicBool::new(false),
             selected: Mutex::new(selected),
+            trial,
         }
     }
 
@@ -200,6 +205,10 @@ impl Switcher {
             return Err(ApiError::upstream_switch_unavailable());
         }
 
+        // **差し替えの印**（ADR-0074 §決定4 / 作業単位 A-19a）。この間は短い試験を始めない。
+        // **試験はまだ止めない** —— 断る差し替え（知らない名前など）では止めない。止めるのは上流に触る直前。
+        let switching = self.trial.begin_switch();
+
         let (Some(path), Some(armed)) =
             (self.profiles_path.as_deref(), supervisor.armed().cloned())
         else {
@@ -241,7 +250,23 @@ impl Switcher {
             starting = prepared.plan.start.len(),
             "上流を差し替えます"
         );
+        // **上流に触るなら、短い試験を止め、止まったことを待ってから触る**（ADR-0074 §決定4 / 作業単位 A-19a）。
+        // **ここまで来た差し替えだけが止める** —— 名前や候補の検査で断った差し替えは、試験に触れない。
+        // **待つのは、試験の依頼を上流へ開いたまま子を止め始めないため。** 止めた試験は記録を書けない
+        // （`trial::gate::Recorder::update`）ので、待たなくても結果には出ない —— **この待ちに見張り番は無い**
+        // （A-19a の変異 M18 が緑で残った）。後から来た会話・試験・`DELETE` は、ここが待たなくても止まり切るまで
+        // 待つ／断られる（`trial::gate` の「止める側が重なったとき」）ので、待たないときに残る違いは
+        // 「この差し替えが、試験の依頼を開いたまま子を止め始めうる」ことだけ。本番の入口では試験の依頼は本物の
+        // HTTP で、落ちるのは一瞬なので、外から観測できる形を作れなかった（レビューの是正の回に M18c で測り直した）。
+        let touches = prepared.plan.touches_upstream(supervisor.running().len());
+        if touches && let Some(stopped) = switching.stop_trial() {
+            stopped.wait().await;
+        }
         execute(&mut supervisor, &armed, prepared).await;
+        if touches {
+            // **差し替えの前の結果は、差し替えた後の上流のものではない**（§決定6）。
+            switching.discard_result();
+        }
         tracing::info!(upstream_profile = ?name, "上流を差し替えました");
 
         // **差し替えたので、いま選ばれている名前にする**（作業単位 F-10b）。
@@ -363,6 +388,18 @@ struct SwitchPlan {
     start: Vec<ProfileLaunch>,
     /// 面ごとの扱い（添字は [`slot`]）。
     touch: [Touch; 2],
+}
+
+impl SwitchPlan {
+    /// **上流に触るか**（短い試験を止めて結果を捨てるか / ADR-0074 §決定4 / 作業単位 A-19a = marukei/personacore#110）。
+    ///
+    /// どちらかの面を触る・子を起こす・子を止める（`running` は、いま走っている子の数）のどれかなら触る。
+    /// **どれでもなければ**（同じ中身のプロファイルを選び直しただけ）、試験はそのまま走らせ、結果も残す。
+    fn touches_upstream(&self, running: usize) -> bool {
+        self.touch.iter().any(|touch| *touch != Touch::Untouched)
+            || !self.start.is_empty()
+            || running > self.keep.len()
+    }
 }
 
 /// その面を担う子。
@@ -930,6 +967,28 @@ mod tests {
         }
     }
 
+    /// **上流に触るか**（短い試験を止めて結果を捨てるか / ADR-0074 §決定4 / 作業単位 A-19a = marukei/personacore#110）。
+    ///
+    /// 面を触る・子を起こす・子を止める、のどれか1つでも触る。どれも無いときだけ触らない（試験の結果を残す）。
+    /// 走っている子の数は「残す子の数と同じ」と「1つ多い」の両側を見る。
+    #[test]
+    fn a_plan_touches_the_upstream_when_it_changes_a_face_or_a_child() {
+        let calm = SwitchPlan {
+            keep: Vec::new(),
+            start: Vec::new(),
+            touch: [Touch::Untouched, Touch::Untouched],
+        };
+        assert!(!calm.touches_upstream(0), "何も変えないのに触ると言う");
+        assert!(calm.touches_upstream(1), "子を1つ止めるのに触らないと言う");
+        for touch in [Touch::External, Touch::KeptChild, Touch::Launched] {
+            for at in 0..2 {
+                let mut plan = calm.clone();
+                plan.touch[at] = touch;
+                assert!(plan.touches_upstream(0), "{touch:?} を面 {at} に");
+            }
+        }
+    }
+
     /// **宛先・綴りが同じで、サンプラの値だけが変わった面は触る**（ADR-0058 §決定2 / 作業単位 A-16）。
     ///
     /// **3通り**（なし→あり・あり→別の値・あり→なし）を、**本文の面だけ**変えて見る ——裏方の面は同じまま
@@ -1474,6 +1533,7 @@ mod tests {
             0,
             // **起動時に選んだ名前**（作業単位 F-10b）。断った差し替えでは変わらないことを末尾で見る。
             Some("kept".to_owned()),
+            Arc::new(TrialGate::default()),
         );
 
         // **対照: 閉じる前は、照会先が無い枝で断る**（印の枝ではない）。

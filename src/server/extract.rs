@@ -820,6 +820,13 @@ impl MemoryExtractor {
         self.sub_context.get()
     }
 
+    /// **裏方の上流の、いまの写し**（短い試験の抽出の段 / ADR-0074 §決定1 / 作業単位 A-19a = marukei/personacore#110）。
+    ///
+    /// 本番の抽出と同じ上流（[`Self::llm`]）。写しを返さない実装（テストのモック）は、そのもの。
+    pub(in crate::server) fn sub_llm(&self) -> Arc<dyn LlmClient> {
+        self.llm.pinned().unwrap_or_else(|| Arc::clone(&self.llm))
+    }
+
     /// 錠を取る。**毒（poison）でも進む**——中身は `JoinHandle` だけで、
     /// 壊れた不変条件が無い。ここで `unwrap` すると
     /// **本文とは無関係な裏方の都合でリクエストが panic する。**
@@ -827,13 +834,15 @@ impl MemoryExtractor {
         self.running.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// **裏方の枠が空いているか。テスト専用**（作業単位 A-8 のレビュー指摘）。
+    /// **裏方の枠が空いているか**（作業単位 A-8 のレビュー指摘でテスト専用として置き、
+    /// A-19a = marukei/personacore#110 から本番も読む —— 短い試験は、裏方が走っていれば始めない / ADR-0074 §決定4）。
     ///
     /// **[`Self::spawn`] が `Busy` と判定する条件の否定そのもの**——
     /// ここが真なら、次の往復の裏方は `Busy` で飛ばない。
     /// 別の条件（DB の書き込みやログの行）で待つと、最後の書き込みからタスクが
     /// 終わるまでの隙が残る。
-    #[cfg(any(test, feature = "testing"))]
+    ///
+    /// **提案の段（横取りできる段）にいる1本も「走っている」と読む** —— 試験はそれを横取りしない。
     pub(super) fn is_idle(&self) -> bool {
         !self
             .take_slot()
@@ -1017,9 +1026,7 @@ impl Extraction {
             // 思考だけの回は空になり、各依頼は既存の「本文が空なら節を出さない」に入る。
             // **剥がした後に、返答の中の暴走を畳む**（ADR-0062 §決定2 / 作業単位 A-21a）。
             // 剥がす前に畳むと、思考を挟んで割れたループを見落とす。
-            character_message: fold_runaway_repetition(&strip_leaked_thinking(raw_reply).text)
-                .text
-                .into_owned(),
+            character_message: character_message_of(raw_reply),
             // **窓は往復の入口で1回だけ読む**（作業単位 B-7 / [`TurnJob::sub_context`]）。
             // ここから先（抽出も変容も）は、この1つの値だけを見る。
             sub_context: self.extractor.current_sub_context(),
@@ -1032,6 +1039,59 @@ impl Extraction {
             axis_discovery_slots: self.axis_discovery_slots,
         });
     }
+}
+
+/// **裏方の依頼に載せるキャラクターの応答**（[`TurnJob::character_message`]）。生出力から、上流が漏らした思考を剥がし、
+/// 返答の中の暴走を畳む（ADR-0053 §決定4・ADR-0062 §決定2）。**順は剥がす → 畳む**（[`Extraction::start`] の注記）。
+///
+/// **短い試験の抽出の段も同じ関数を通す**（ADR-0074 §決定2 —— 依頼は本番と同じ関数で組む / 作業単位 A-19a）。
+pub(in crate::server) fn character_message_of(raw_reply: &str) -> String {
+    fold_runaway_repetition(&strip_leaked_thinking(raw_reply).text)
+        .text
+        .into_owned()
+}
+
+/// **抽出の依頼を組む**（本番の [`extract`] と、短い試験の抽出の段が通る1つの関数 / ADR-0074 §決定2）。
+///
+/// **予算は依頼の上限（[`SubContext::prompt_limit`]）**。手本の綴りの決め方は下の注記（ここが唯一の決定点）。
+pub(in crate::server) fn extraction_prompt(
+    display_name: &DisplayName,
+    user_message: &str,
+    character_message: &str,
+    known_memories: &[crate::domain::Memory],
+    limit: u32,
+) -> ExtractionPrompt {
+    build_extraction_prompt(&ExtractionInput {
+        display_name,
+        user_message,
+        character_message,
+        known_memories,
+        // **予算も門も同じ1つの上限から出る**（作業単位 B-7）。
+        // 別々に決めると、記憶を載せる側と捨てる側が違う数を見ることになる。
+        budget: limit,
+        // **本番の手本の綴りはここが唯一の決定点**（作業単位 22a / ADR-0021 §15）。
+        //
+        // **既定を変えるのはこの作業単位ではない。** 22b の実機 A/B で
+        // [`ExampleStyle::CharacterOnly`] が効くと分かってから差し替える。
+        // **見張り番は [`a_request_exactly_at_the_limit_is_sent`] と
+        // [`the_test_only_entry_points_hand_back_what_production_sends`]。**
+        // どちらも [`expected_request`]（**綴りを直書き**）ないし本番が上流へ渡した
+        // 依頼そのものと突き合わせるので、ここを `CharacterOnly` に変えると赤になる
+        // （実測 / 2026-08-27 の B-11 のレビュー: この2本 ＋
+        // `tests/server_memory_extraction.rs` の
+        // `the_sub_model_reaches_the_upstream_through_the_real_bind` の計3本）。
+        //
+        // > **⚠ 上限を超える側（[`a_request_one_byte_over_the_limit_is_dropped`]）は
+        // > 綴りを観測できない。** あちらは**依頼を送らない**回を見ているので本文が無く、
+        // > `prompt_tokens=` でも区別できない——**手本の2つの綴りは枠が1トークンも
+        // > 違わないことを [`every_example_style_leaves_the_same_room_for_a_conversation`]
+        // > が要求している**（バイト数が同じ）。
+        // > **B-11 の前は `ClosingStyle` の話で、そちらは3バイト差があったので赤になった。**
+        // > **値だけ差し替えて主張を残さないこと。**
+        //
+        // **A-19a でこの関数へ移した**（本番の抽出と短い試験が同じ手本で組むため）。主張は変えていない。
+        example_style: ExampleStyle::Balanced,
+    })
 }
 
 /// **1往復ぶんの裏方。タスクの中で走る**（応答の経路ではない）。
@@ -1186,35 +1246,14 @@ async fn extract(store: &Store, llm: &dyn LlmClient, job: &TurnJob) {
 
     // 予算は `prompt` 側が配る（ADR-0021 §13 / CLAUDE.md 3節）。
     // **入らなかった件数はここでログに出すだけ**——選ぶのはあちらの責務。
-    let prompt = build_extraction_prompt(&ExtractionInput {
-        display_name: &job.display_name,
-        user_message: &job.user_message,
-        character_message: &job.character_message,
-        known_memories: &known_memories,
-        // **予算も門も同じ1つの上限から出る**（作業単位 B-7）。
-        // 別々に決めると、記憶を載せる側と捨てる側が違う数を見ることになる。
-        budget: sub_context.prompt_limit(),
-        // **本番の手本の綴りはここが唯一の決定点**（作業単位 22a / ADR-0021 §15）。
-        //
-        // **既定を変えるのはこの作業単位ではない。** 22b の実機 A/B で
-        // [`ExampleStyle::CharacterOnly`] が効くと分かってから差し替える。
-        // **見張り番は [`a_request_exactly_at_the_limit_is_sent`] と
-        // [`the_test_only_entry_points_hand_back_what_production_sends`]。**
-        // どちらも [`expected_request`]（**綴りを直書き**）ないし本番が上流へ渡した
-        // 依頼そのものと突き合わせるので、ここを `CharacterOnly` に変えると赤になる
-        // （実測 / 2026-08-27 の B-11 のレビュー: この2本 ＋
-        // `tests/server_memory_extraction.rs` の
-        // `the_sub_model_reaches_the_upstream_through_the_real_bind` の計3本）。
-        //
-        // > **⚠ 上限を超える側（[`a_request_one_byte_over_the_limit_is_dropped`]）は
-        // > 綴りを観測できない。** あちらは**依頼を送らない**回を見ているので本文が無く、
-        // > `prompt_tokens=` でも区別できない——**手本の2つの綴りは枠が1トークンも
-        // > 違わないことを [`every_example_style_leaves_the_same_room_for_a_conversation`]
-        // > が要求している**（バイト数が同じ）。
-        // > **B-11 の前は `ClosingStyle` の話で、そちらは3バイト差があったので赤になった。**
-        // > **値だけ差し替えて主張を残さないこと。**
-        example_style: ExampleStyle::Balanced,
-    });
+    // **手本の綴りの決め方は [`extraction_prompt`] の注記**（短い試験と同じ関数 / 作業単位 A-19a）。
+    let prompt = extraction_prompt(
+        &job.display_name,
+        &job.user_message,
+        &job.character_message,
+        &known_memories,
+        sub_context.prompt_limit(),
+    );
     let known = KnownMemoryCounts::of(&prompt);
     let messages = prompt.into_messages();
 
@@ -1436,7 +1475,10 @@ pub(in crate::server) fn record_vanished(job: &TurnJob, what: &'static str, err:
 /// **ここで `SubContext` を受けて自分で半分にしないこと**——
 /// `prompt` へ渡す予算と門が別々に半分を計算する形になり、
 /// 片方だけを緩める変異が「配分は狭いのに門は広い」状態を作る。
-fn extraction_request(messages: Vec<ChatMessage>, limit: u32) -> Result<ChatRequest, u32> {
+pub(in crate::server) fn extraction_request(
+    messages: Vec<ChatMessage>,
+    limit: u32,
+) -> Result<ChatRequest, u32> {
     let tokens = request_tokens(&messages);
     if tokens > limit {
         return Err(tokens);

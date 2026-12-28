@@ -79,7 +79,7 @@ use utoipa::{OpenApi, PartialSchema, ToSchema};
 use super::chat::{ASSISTANT_ROLE, finish_reason_schema};
 use super::error::{ApiError, ErrorBody};
 use super::relay::{CHUNK_OBJECT, DONE_DATA};
-use super::{admin, chat, listening_port, models, profile_editor, switch, upstream};
+use super::{admin, chat, listening_port, models, profile_editor, switch, trial, upstream};
 
 /// **実験中の口に付ける拡張の名前**（ADR-0047 §② P-2b「安定度を口ごとに名乗る」）。
 ///
@@ -214,7 +214,14 @@ const STABILITY_EXTENSION: &str = "x-personacore-stability";
 /// （`origin`）の欄 `empty_retries`（空の本文を自動で引き直した回数 0〜2。この欄より前の返答は `null`）。要求と応答の
 /// `enum` の値と応答の欄の追加だけなので小さい側。出どころの `version` は 1 のまま。
 /// 既存の7種類の印と、既存の欄の意味は変えていない。
-pub const API_VERSION: &str = "1.16";
+///
+/// **`1.17`**（作業単位 A-19a = marukei/personacore#110 / ADR-0074 §決定7）: 新しい口 `POST` / `GET` / `DELETE
+/// /admin/upstream/trial`（いま選んでいる上流を短く試す。始める 202・途中経過と最後の結果・止める）。新しい失敗 409
+/// `upstream_trial_in_progress` / `upstream_trial_reply_in_progress` / `upstream_trial_background_busy` /
+/// `upstream_trial_switch_in_progress` / `upstream_trial_body_unavailable` / `upstream_trial_shutting_down`。
+/// 口と失敗の追加だけなので小さい側。
+/// **既存の口の形と、会話を断る条件は変えていない**（試験は会話に譲る / §決定4）。
+pub const API_VERSION: &str = "1.17";
 
 /// **ルータに届いた要求への全部の応答に付ける、API の版のヘッダの名前**
 /// （HTTP では大文字小文字を区別しない。仕様書の `headers` の鍵もこの綴り）。
@@ -306,6 +313,9 @@ impl ToSchema for OpenApiDocument {
         chat::chat_completions,
         upstream::get_upstream,
         upstream::check_upstream,
+        trial::start_trial,
+        trial::get_trial,
+        trial::stop_trial,
         switch::switch_profile,
         profile_editor::list_profiles,
         profile_editor::save_profile,
@@ -1313,11 +1323,11 @@ mod tests {
         let routes = routes_in(include_str!("mod.rs"));
         assert_eq!(
             routes.len(),
-            33,
+            36,
             "前提: 走査がルート表を読めていること（2026-09-30 は 22。作業単位 A-12a で取り決めの4つを足して 26、\
              A-12c-1 で提案の採否の2つを足して 28、B-66 で上流へいま照会する口を足して 29、\
-             F-12a で待ち受けのポートの2つを足して 31、A-25 で複製の口を足して 32、A-29a で返答の印の口を足して 33 / \
-             数えたのは走査の外）: {routes:?}"
+             F-12a で待ち受けのポートの2つを足して 31、A-25 で複製の口を足して 32、A-29a で返答の印の口を足して 33、\
+             A-19a で短い試験の3つを足して 36 / 数えたのは走査の外）: {routes:?}"
         );
         assert_eq!(routes, documented_operations(&document()));
     }
@@ -1399,6 +1409,9 @@ mod tests {
             upstream::__path_get_upstream,
             upstream::__path_check_upstream,
             switch::__path_switch_profile,
+            trial::__path_start_trial,
+            trial::__path_get_trial,
+            trial::__path_stop_trial,
             profile_editor::__path_list_profiles,
             profile_editor::__path_save_profile,
             listening_port::__path_get_server,
@@ -2010,6 +2023,15 @@ mod tests {
         ("StatAllocView", "axis"),
         ("StatsView", "character"),
         ("SwitchRequest", "name"),
+        // 短い試験（ADR-0074 / 作業単位 A-19a）。文面は日本語の定数、モデル名は利用者の環境の綴り、
+        // 発言と返答は作り物の会話と上流の返答そのもの。
+        ("TrialFindingView", "message"),
+        ("TrialMainView", "model"),
+        ("TrialRunView", "reply"),
+        ("TrialRunView", "user"),
+        ("TrialSubView", "model"),
+        ("TrialTurnView", "reply"),
+        ("TrialTurnView", "user"),
         ("UnreadableCharacterView", "handle"),
         ("UpdateCharacterRequest", "base_persona"),
         ("UpdateCharacterRequest", "display_name"),

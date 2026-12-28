@@ -65,6 +65,7 @@ mod reply_origin;
 mod seal;
 mod switch;
 mod telemetry;
+mod trial;
 mod turn;
 mod upstream;
 mod upstream_job;
@@ -392,6 +393,9 @@ pub(crate) struct AppState {
     ///
     /// **保存の置き場所は [`Self::switcher`] と同じ1つの値（`profiles_file`）から作る**（`serve`）。
     listening: Arc<listening_port::Listening>,
+    /// **会話の返答・差し替え・短い試験の順番の決まり**（ADR-0074 §決定4 / 作業単位 A-19a = marukei/personacore#110 /
+    /// `trial::gate`）。**1つを全リクエストで共有し、[`Self::switcher`] も同じものを持つ**（`serve`）。
+    trial: Arc<trial::gate::TrialGate>,
 }
 
 /// **直近のターンで載った取り決めの件数**（作業単位 A-12a の決め直し / [`AppState::agreement_fit`]）。
@@ -565,6 +569,27 @@ impl AppState {
     /// 保存に成功した直後の1箇所だけで、非ストリーミングと中継の両方がそこを通る。
     pub(in crate::server) fn extraction(&self, character: &Character) -> extract::Extraction {
         extract::Extraction::new(Arc::clone(&self.extraction), character)
+    }
+
+    /// **裏方の仕掛けそのもの**（短い試験が裏方の枠と裏方の上流を読む / ADR-0074 §決定1・4 / 作業単位 A-19a）。
+    pub(in crate::server) const fn extractor(&self) -> &Arc<extract::MemoryExtractor> {
+        &self.extraction
+    }
+
+    /// **会話の返答・差し替え・短い試験の順番の決まり**（`trial::gate` / ADR-0074 §決定4）。
+    pub(in crate::server) const fn trial(&self) -> &Arc<trial::gate::TrialGate> {
+        &self.trial
+    }
+
+    /// **[`Self::budget`] と同じ1回の読みで、本文の窓も返す。窓が分からなければ `None`**
+    /// （落とし所の窓で組んでいる / 短い試験の候補が窓の半分を見る / ADR-0074 §決定3）。
+    ///
+    /// 明示した窓（コンテキスト長を書いた面・環境変数）は分かっている側。見張り番は
+    /// `tests/server_upstream_trial.rs` の `an_upstream_that_does_not_tell_its_window_gets_no_room_candidate`。
+    pub(in crate::server) fn budget_with_window(
+        &self,
+    ) -> (TokenBudget, config::BodyFace, Option<u32>) {
+        self.budget.turn_with_window()
     }
 
     /// **上流について観測できたこと**の現在値（作業単位 G-3b）。
@@ -2190,12 +2215,17 @@ impl App {
         // **覚える先（ADR-0042 §決定9）も同じ値から作る**——既定の置き場所のときだけ覚える。
         //
         // **いま選ばれている名前（作業単位 F-10b）は起動時の選択から始め、以後は差し替えが書き換える。**
+        //
+        // **短い試験の順番の決まりは、差し替えと会話の口が同じ1つを持つ**（ADR-0074 §決定4 / 作業単位 A-19a）——
+        // 別々に作ると、差し替えが止める試験と会話が止める試験が別の器を見る。
+        let trial = Arc::new(trial::gate::TrialGate::default());
         let switcher = Arc::new(switch::Switcher::new(
             supervisor,
             self.profiles_file.path().map(std::path::Path::to_path_buf),
             remembered::memory_for(&self.profiles_file),
             self.local_addr.port(),
             self.selected_profile,
+            Arc::clone(&trial),
         ));
         // **保存の置き場所は、差し替え・画面の保存と同じ1つの値から**（ADR-0057 §決定5 / `listening_port::memory_for`）。
         // **番号は実際に開いた番号**（`local_addr`。設定値ではない）。
@@ -2231,6 +2261,7 @@ impl App {
             // **部品の数の記憶も空から始める**（ADR-0052 §推奨6。冷えた最初のターンが少し遅くなるだけ）。
             parts: Arc::new(counted_plan::PartMemory::default()),
             listening,
+            trial: Arc::clone(&trial),
         };
         let store = state.store.clone();
 
@@ -2261,6 +2292,11 @@ impl App {
         // だけ**だから——`Store::close` は冪等で、`add_memory` の失敗は
         // `run` の中で握り潰される（応答はとうに返っている）。
         // **順序に寄りかかった主張をこの下に足すなら、そのときに見張り番も足すこと。**
+        //
+        // **走っている短い試験も止め、止まるまで待つ**（ADR-0074 / 作業単位 A-19a —— タスクを残さない）。
+        // 試験は DB に触れないので、`Store::close` との順は問わない。差し替えの終了処理より前に置くのは、
+        // 進行中の差し替えが試験の止まりを待っていても、待ちがここで解けるように（止めるのは `abort` で、すぐ効く）。
+        trial.shutdown().await;
         extraction.shutdown();
 
         // **控えた子だけを止め、終了を待つ**（ADR-0042 §決定2）。
@@ -2311,6 +2347,16 @@ fn router(state: AppState, port: host_guard::ListeningPort) -> Router {
         // **観測を書き換える口ではない** —— 照会するのは5分ごとと同じ中身（`context::UpstreamChecker`）で、
         // 宛先も綴りも本文で受け取らない（本文は読まない）。**面を指すパスにもしない**（両方の面をまとめて照会する）。
         .route("/admin/upstream/check", post(upstream::check_upstream))
+        // **いま選んでいる上流を、短く試す**（ADR-0074 §決定7 / 作業単位 A-19a = marukei/personacore#110）。
+        //
+        // **要求の本文は受け取らない**（宛先もモデルも選ばせない —— `check` と同じ）。試す相手は、いま本文と裏方が
+        // 使っている2つの面だけ（§決定1）。**面を指すパスにもしない。**
+        .route(
+            "/admin/upstream/trial",
+            post(trial::start_trial)
+                .get(trial::get_trial)
+                .delete(trial::stop_trial),
+        )
         // **走ったまま上流を差し替える**（ADR-0042 §決定4・5 / 作業単位 F-4b-2）。
         //
         // **`/admin/upstream` そのものには書き込みの口を生やさない**（`GET` だけ / 405）。
