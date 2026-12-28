@@ -64,6 +64,12 @@ let gates: Map<string, [number, Promise<void>]>;
  * この画面が開いた時点の先頭ではなく、**その後に書かれた会話**へ着地させる。
  */
 let landOverride: number | null;
+/** **固定した送り先（`aoi@<id>`）で送っても、この会話へ着地させる**（`null` なら送り先のとおり）。 */
+let forceLand: number | null;
+/** 送った発言 → 門。**その回は、門が開くまで1文字も流さず、保存もしない。** */
+let replyGates: Map<string, Promise<void>>;
+/** **`[DONE]` を流さず、保存もせずに切る**回の発言。 */
+let cutReplies: Set<string>;
 /** 代役のサーバが保存する行の次の id。 */
 let nextId: number;
 /** 一覧を失敗させるキャラクター。 */
@@ -116,12 +122,21 @@ function json(body: unknown, status = 200): Response {
   } as unknown as Response;
 }
 
-/** 1回ぶんの SSE（本文1件と `[DONE]`）。 */
-function stream(model: string, text: string): Response {
+/**
+ * 1回ぶんの SSE（本文1件と `[DONE]`）。
+ *
+ * `begin` は最初の1件を流す前に待つもの（保存もここで済ませる）。`cut` なら `[DONE]` を流さずに切る。
+ */
+function stream(
+  model: string,
+  text: string,
+  begin: () => Promise<void>,
+  cut: boolean,
+): Response {
   const encoder = new TextEncoder();
   const events = [
     `data: ${JSON.stringify({ model, choices: [{ delta: { content: text } }] })}\n\n`,
-    "data: [DONE]\n\n",
+    ...(cut ? [] : ["data: [DONE]\n\n"]),
   ];
   let index = 0;
   return {
@@ -129,14 +144,15 @@ function stream(model: string, text: string): Response {
     status: 200,
     body: {
       getReader: () => ({
-        read: () => {
+        read: async () => {
+          if (index === 0) {
+            await begin();
+          }
           const next = events[index];
           index += 1;
-          return Promise.resolve(
-            next === undefined
-              ? { done: true, value: undefined }
-              : { done: false, value: encoder.encode(next) },
-          );
+          return next === undefined
+            ? { done: true, value: undefined }
+            : { done: false, value: encoder.encode(next) };
         },
         cancel: () => Promise.resolve(undefined),
       }),
@@ -198,16 +214,24 @@ function stubFetch(): void {
       const [handle, suffix] = body.model.split("@");
       const sessionId =
         suffix !== undefined
-          ? Number(suffix)
+          ? (forceLand ?? Number(suffix))
           : (landOverride ?? lists.get(handle ?? "")?.[0]?.id ?? 41);
       const reply = replies.shift() ?? "「うん」";
+      const said = body.messages.at(-1)?.content ?? "";
+      const cut = cutReplies.has(said);
       // **本物と同じく、`[DONE]` の前に往復を保存する**（`relay.rs` は保存してから `[DONE]` を流す）。
-      const saved = conversations.get(sessionId) ?? [];
-      saved.push(message(nextId, "user", body.messages.at(-1)?.content ?? ""));
-      saved.push(message(nextId + 1, "assistant", reply));
-      nextId += 2;
-      conversations.set(sessionId, saved);
-      return stream(`${handle ?? ""}@${sessionId}`, reply);
+      const begin = async (): Promise<void> => {
+        await replyGates.get(said);
+        if (cut) {
+          return;
+        }
+        const saved = conversations.get(sessionId) ?? [];
+        saved.push(message(nextId, "user", said));
+        saved.push(message(nextId + 1, "assistant", reply));
+        nextId += 2;
+        conversations.set(sessionId, saved);
+      };
+      return stream(`${handle ?? ""}@${sessionId}`, reply, begin, cut);
     }
     const path = new URL(url, "http://127.0.0.1");
     const listed = /^\/admin\/characters\/([^/]+)\/sessions$/u.exec(path.pathname);
@@ -334,6 +358,9 @@ beforeEach(() => {
   replies = [];
   gates = new Map();
   landOverride = null;
+  forceLand = null;
+  replyGates = new Map();
+  cutReplies = new Set();
   nextId = 1001;
   failingList = new Set();
   conversations = new Map([
@@ -695,6 +722,137 @@ describe("送った返事が、出している会話と別の会話に着地し�
     expect(target.querySelectorAll("ol.turns > li")).toHaveLength(2);
     expect(occurrences("こんにちは")).toBe(1);
     expect(occurrences("やあ")).toBe(1);
+
+    await unmount(view, { outro: false });
+  });
+
+  const READ_12 = "/admin/characters/aoi/sessions/12/messages";
+
+  /** この画面の回の返答（受信中も含む）。 */
+  function replyItems(): HTMLElement[] {
+    return [...target.querySelectorAll<HTMLElement>("ol.turns > li.assistant")];
+  }
+
+  /**
+   * **読み直しを待つ間に送った回**（B-89 / marukei/personacore#103）。
+   *
+   * 読み直しが返ると前の回が落ち、後の回は前へ詰まる。**書く先を位置で覚えていると、後の回は
+   * 「受信中…」のまま残り、届いた返答が出ない。** 後の回の1文字目は、前の回が落ちた**後**に流す。
+   */
+  it("読み直しを待つ間に送った回にも、返答と結末と保存先が書かれる", async () => {
+    landOverride = 12;
+    replies = ["「やあ、こっちだよ」", "「続けよう」"];
+    const view = mount(ChatView, { target });
+    await waitForCharacters();
+    await vi.waitFor(() => expect(historyIds()).toEqual([110, 111, 112, 113, 114]));
+
+    const releaseRead = hold(READ_12);
+    await sendAndSettle("こんにちは");
+    await vi.waitFor(() => expect(urls).toContain(READ_12));
+    // **読み直しはまだ返っていない。** 前の回はこの画面に残っている。
+    expect(replyItems()).toHaveLength(1);
+
+    let releaseReply: () => void = () => undefined;
+    replyGates.set("続けて", new Promise<void>((resolve) => (releaseReply = resolve)));
+    const textarea = target.querySelector("textarea") as HTMLTextAreaElement;
+    textarea.value = "続けて";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    button("送信").click();
+    await vi.waitFor(() => expect(replyItems()).toHaveLength(2));
+
+    releaseRead();
+    // **落ちるのは前の回だけ。** 受信中の回は残る。
+    await vi.waitFor(() => expect(historyIds()).toEqual([201, 202, 1001, 1002]));
+    await vi.waitFor(() => expect(replyItems()).toHaveLength(1));
+    expect(replyItems()[0]?.textContent).toContain("応答を待っています");
+    expect(occurrences("こんにちは")).toBe(1);
+
+    releaseReply();
+    await vi.waitFor(() => expect(button("中止").disabled).toBe(true));
+    flushSync();
+    expect(replyItems()).toHaveLength(1);
+    expect(replyItems()[0]?.textContent).toContain("続けよう");
+    // 終わっていない回には「応答を待っています…」か「受信中…」が出る。
+    expect(replyItems()[0]?.textContent).not.toMatch(/応答を待っています|受信中/u);
+    expect(occurrences("続けて")).toBe(1);
+    // **保存先も書かれている。** 印を開くと、保存先の会話からこの返答を引き当てて、印の釦が並ぶ
+    // （保存先が分からない回では並ばない）。
+    replyItems()[0]?.querySelector<HTMLButtonElement>("button.reply-marks-toggle")?.click();
+    await vi.waitFor(() =>
+      expect(replyItems()[0]?.querySelector('[aria-label="「長すぎる」の印"]')).not.toBeNull(),
+    );
+
+    await unmount(view, { outro: false });
+  });
+
+  /**
+   * **読み直しが返る前に、次の回まで終わったとき。** 次の回も別の会話に着地したと見えるので、もう一度読み直し、
+   * 前の読み直しの結果は捨てられる。**後の読み直しの中には両方の回が入っている**ので、両方を落とす。
+   */
+  it("読み直しが返る前に次の回まで終わっても、どの往復も1回ずつ出る", async () => {
+    landOverride = 12;
+    replies = ["「やあ、こっちだよ」", "「続けよう」"];
+    const view = mount(ChatView, { target });
+    await waitForCharacters();
+    await vi.waitFor(() => expect(historyIds()).toEqual([110, 111, 112, 113, 114]));
+
+    const releaseRead = hold(READ_12);
+    await sendAndSettle("こんにちは");
+    await vi.waitFor(() => expect(urls).toContain(READ_12));
+    await sendAndSettle("続けて");
+
+    // 代役の1ページは5件なので、先頭の 201 は次のページへ回る。
+    await vi.waitFor(() => expect(historyIds()).toEqual([202, 1001, 1002, 1003, 1004]));
+    releaseRead();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync();
+    expect(replyItems()).toHaveLength(0);
+    for (const once of ["こんにちは", "やあ、こっちだよ", "続けて", "続けよう"]) {
+      expect(occurrences(once), once).toBe(1);
+    }
+
+    await unmount(view, { outro: false });
+  });
+
+  /** **保存されなかった回は、読み直した中に無い。** 落とすと、届いていた分ごと画面から消える。 */
+  it("保存されずに切れた回は、読み直しても残る", async () => {
+    landOverride = 12;
+    replies = ["「やあ、途中で"];
+    cutReplies = new Set(["こんにちは"]);
+    const view = mount(ChatView, { target });
+    await waitForCharacters();
+    await vi.waitFor(() => expect(historyIds()).toEqual([110, 111, 112, 113, 114]));
+
+    await sendAndSettle("こんにちは");
+
+    await vi.waitFor(() => expect(historyIds()).toEqual([201, 202]));
+    expect(replyItems()).toHaveLength(1);
+    expect(replyItems()[0]?.textContent).toContain("やあ、途中で");
+    expect(occurrences("こんにちは")).toBe(1);
+
+    await unmount(view, { outro: false });
+  });
+
+  /**
+   * **読み直した会話に入っていない回は落とさない**（別の会話に保存された回）。
+   *
+   * 固定した送り先と違う会話への着地（`forceLand`）は、いまのサーバでは起きないはずの形で、守りとして見ている。
+   */
+  it("前に出していた会話に保存された回は、読み直しても残る", async () => {
+    replies = ["「41の返事」", "「12の返事」"];
+    const view = mount(ChatView, { target });
+    await waitForCharacters();
+    await vi.waitFor(() => expect(historyIds()).toEqual([110, 111, 112, 113, 114]));
+
+    await sendAndSettle("41への発言");
+    forceLand = 12;
+    await sendAndSettle("12への発言");
+
+    await vi.waitFor(() => expect(historyIds()).toEqual([201, 202, 1003, 1004]));
+    await vi.waitFor(() => expect(replyItems()).toHaveLength(1));
+    expect(replyItems()[0]?.textContent).toContain("41の返事");
+    expect(occurrences("12の返事")).toBe(1);
 
     await unmount(view, { outro: false });
   });
