@@ -1244,7 +1244,7 @@ impl ApiError {
     pub const fn upstream_trial_switch_in_progress() -> Self {
         Self {
             status: StatusCode::CONFLICT,
-            message: "上流を差し替えています。差し替えが終わってから頼んでください",
+            message: "上流を切り替えています。切り替えが終わってから頼んでください",
             kind: "invalid_request_error",
             code: Some("upstream_trial_switch_in_progress"),
         }
@@ -1257,7 +1257,7 @@ impl ApiError {
     pub const fn upstream_trial_body_unavailable() -> Self {
         Self {
             status: StatusCode::CONFLICT,
-            message: "本文の上流がまだ答えられる状態ではありません。上流を起こして準備が済んでから頼んでください",
+            message: "会話の返答を作る上流がまだ答えられる状態ではありません。上流を起こして準備が済んでから頼んでください",
             kind: "invalid_request_error",
             code: Some("upstream_trial_body_unavailable"),
         }

@@ -10,6 +10,7 @@
  * および `src/server/error.rs` の `ErrorBody`。
  * **上流の観測・プロファイル・差し替え・待ち受けのポートの型は、それぞれの `.rs` が写し元**
  * （`upstream.rs` / `profile_editor.rs` / `switch.rs` / `listening_port.rs`。一覧は `tests/api-fields.test.ts`）。
+ * **上流を短く試した結果の型は `trial/view.rs` が写し元**（作業単位 A-19）。
  *
  * **⚠ 上限（`Persona::MAX_CHARS` など）はここに無い。** 写し元が違う
  * （`src/domain/character.rs`）ので `src/lib/characterEdit.ts` が持つ。
@@ -1491,6 +1492,112 @@ export interface SwitchRequest {
 }
 
 /**
+ * **上流を短く試した結果**（`trial/view.rs` の `TrialReport` / 作業単位 A-19 = marukei/personacore#37）。
+ *
+ * `GET` / `POST` / `DELETE /admin/upstream/trial` の3つとも、この形で返る。
+ * **`trial` が `null` なら、この起動ではまだ試していない**（か、上流の差し替えで捨てた）。
+ *
+ * **綴りの欄（`state` / `stopped_by` / `stage` / `kind` …）は閉じた型にしていない**（`LaunchView.state` と同じ立場 ——
+ * 後の版の綴りが来ても画面は固まらない / `upstreamTrial.ts`）。
+ */
+export interface TrialReport {
+  trial: TrialView | null;
+}
+
+/** 1回の試験（`trial/view.rs` の `TrialView`）。 */
+export interface TrialView {
+  /** `running` / `finished` / `stopped`。 */
+  state: string;
+  /** 止めた理由（`reply` / `switch` / `requested` / `shutdown` / `interrupted`）。**止めていなければ `null`。** */
+  stopped_by: string | null;
+  /** いまの段（`conversation` / `extraction` / `done`）。止めた試験は止めたときの段。 */
+  stage: string;
+  /** 終わった数（会話の往復と抽出の回の和）。 */
+  done: number;
+  /** 全部の数。 */
+  total: number;
+  main: TrialMainView;
+  sub: TrialSubView;
+  /** 思考の量ごとの会話（始めた分だけ。`none` → `low` の順）。 */
+  conversation: TrialArmView[];
+  extraction: TrialExtractionView;
+  /** 分かったこと（**最後まで走った試験だけ**。走っている・止めた試験は空）。 */
+  findings: TrialFindingView[];
+  /** 値の候補（**最後まで走った試験だけ**）。**書くのは利用者。** */
+  candidates: TrialCandidatesView;
+}
+
+/** 会話の返答を作る側（`main`）を、何で測ったか（`trial/view.rs` の `TrialMainView`）。 */
+export interface TrialMainView {
+  model: string;
+  /** プロファイルに書いた思考の量。**書いていなければ `null`**（送る値は `none`）。 */
+  reasoning_effort: string | null;
+  /** 会話で送った返答の上限。 */
+  response_tokens: number;
+  /** コンテキスト長。**分からなければ `null`。** */
+  context_tokens: number | null;
+}
+
+/** 記憶の抽出をする側（`sub`）を、何で測ったか（`trial/view.rs` の `TrialSubView`）。 */
+export interface TrialSubView {
+  model: string;
+  /** 抽出で送った応答の上限。 */
+  response_tokens: number;
+}
+
+/** 1つの思考の量で送った会話（`trial/view.rs` の `TrialArmView`）。 */
+export interface TrialArmView {
+  reasoning_effort: string;
+  turns: TrialTurnView[];
+}
+
+/** 会話の1往復（`trial/view.rs` の `TrialTurnView`）。**`reply` は上流が返した本文そのもの（信頼できない入力）。** */
+export interface TrialTurnView {
+  user: string;
+  reply: string;
+  failed: boolean;
+  over_budget: boolean;
+  empty: boolean;
+  cut: boolean;
+  leaked: boolean;
+  completion_tokens: number | null;
+  first_char_ms: number | null;
+  turn_ms: number;
+}
+
+/** 記憶の抽出（`trial/view.rs` の `TrialExtractionView`）。 */
+export interface TrialExtractionView {
+  /** `pending` / `running` / `tested` / `untested`。 */
+  state: string;
+  /** 最後まで試せなかった理由（`unavailable` / `over_window` / `failed`）。**`untested` でなければ `null`。** */
+  untested_because: string | null;
+  runs: TrialRunView[];
+}
+
+/** 抽出の1回（`trial/view.rs` の `TrialRunView`）。**`reply` は上流が返した本文そのもの。** */
+export interface TrialRunView {
+  /** どの往復か（1 から）。 */
+  exchange: number;
+  user: string;
+  reply: string;
+  failed: boolean;
+  cut: boolean;
+  found: boolean;
+}
+
+/** 分かったこと（`trial/view.rs` の `TrialFindingView`）。**`message` はサーバの文のまま出す。** */
+export interface TrialFindingView {
+  kind: string;
+  message: string;
+}
+
+/** 値の候補（`trial/view.rs` の `TrialCandidatesView`）。**画面は書かない。** */
+export interface TrialCandidatesView {
+  response_tokens: number | null;
+  reasoning_effort: string | null;
+}
+
+/**
  * `GET /admin/server` の応答（`listening_port.rs` の `ServerView` / 作業単位 F-12b / ADR-0057 §決定5・6）。
  *
  * **出どころ（`*_source`）は `environment` / `saved` / `default`。** 綴りを閉じた型にしていない
@@ -1884,6 +1991,37 @@ export function switchUpstreamProfile(
     body,
     signal,
   );
+}
+
+/**
+ * `GET /admin/upstream/trial` — **短く試している途中経過か、最後の結果**（作業単位 A-19）。
+ *
+ * **失敗しない口**（まだ試していなければ `trial: null`）。結果はサーバのプロセスの中だけにあり、
+ * 再起動と、上流に触る差し替えで消える。
+ */
+export function getUpstreamTrial(signal?: AbortSignal): Promise<TrialReport> {
+  return getJson<TrialReport>("/admin/upstream/trial", signal);
+}
+
+/**
+ * `POST /admin/upstream/trial` — **いま選んでいる上流を、短く試し始める**（作業単位 A-19）。
+ *
+ * **本文は送らない**（宛先もモデルも選ばせない）。始めたら 202 で、始めた直後の記録が返る。
+ * **始められなければ 409**（ほかの試験・会話の返答・裏方の処理・差し替えが動いている、本文の上流が答えない、
+ * サーバを止めている）。**読み分けはしない。サーバの文面をそのまま出す**（`UpstreamTrial.svelte`）。
+ */
+export function startUpstreamTrial(signal?: AbortSignal): Promise<TrialReport> {
+  return sendJson<TrialReport>("POST", "/admin/upstream/trial", undefined, signal);
+}
+
+/**
+ * `DELETE /admin/upstream/trial` — **走っている試験を止める**（作業単位 A-19）。
+ *
+ * **いま送っている依頼の終わりを待たず、依頼ごと打ち切って**（`src/server/trial/gate.rs` の `abort`）、
+ * 試験が落ちてから、そこまでの結果を返す。走っていなければ、最後の結果をそのまま 200 で返す。
+ */
+export function stopUpstreamTrial(signal?: AbortSignal): Promise<TrialReport> {
+  return sendJson<TrialReport>("DELETE", "/admin/upstream/trial", undefined, signal);
 }
 
 /**

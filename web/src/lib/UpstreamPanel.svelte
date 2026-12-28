@@ -30,6 +30,9 @@
    * **例外の3つ目: 「いま確かめる」**（作業単位 B-66 / Issue origin#94）。サーバが5分ごとにしている上流への照会を、
    * いま1回頼むだけで、観測を画面から書き換えない（`POST /admin/upstream/check`）。
    *
+   * **「上流を短く試す」は観測の節の外に、別の節として置く**（作業単位 A-19 / `UpstreamTrial.svelte`）。
+   * 作り物の会話で上流を試すだけで、観測もプロファイルも書き換えない。
+   *
    * # 書いた値と観測した値を混ぜない（Issue origin#24 の閉じる条件）
    *
    * **上の節は `GET /admin/upstream`（上流に聞いた値・起こした状態）、
@@ -115,6 +118,7 @@
   } from "./upstreamStatus";
   import { browserZone } from "./timestamp";
   import UpstreamProfiles from "./UpstreamProfiles.svelte";
+  import UpstreamTrial from "./UpstreamTrial.svelte";
 
   let {
     pollIntervalMs = 2000,
@@ -217,6 +221,20 @@
     report = next;
   }
 
+  /**
+   * **差し替えが済んだ回数**（作業単位 A-19 / 「上流を短く試す」の節へ渡す読み直しの合図）。
+   *
+   * サーバは上流に触る差し替えで試験の結果を捨てる（ADR-0074 §決定6）ので、**同じ画面で差し替えた後に
+   * 古い結果を見せ続けない。** 進めるのは差し替えの応答を採ったときだけ（「いま確かめる」は差し替えではない）。
+   */
+  let switches = $state(0);
+
+  /** **差し替えの応答を採る**（下の節の切り替えと、起こすボタン）。採ったら試験の節に読み直させる。 */
+  function adoptSwitch(next: UpstreamReport): void {
+    adopt(next);
+    switches += 1;
+  }
+
   /** **起こす依頼の応答を待っているプロファイルの名前**（作業単位 F-10b）。`null` は待っていない。 */
   let starting = $state<string | null>(null);
   /** 起こす依頼が断られた理由（409 等。次に押したら消す）。 */
@@ -239,7 +257,7 @@
       if (lifetime.signal.aborted) {
         return;
       }
-      adopt(next);
+      adoptSwitch(next);
     } catch (thrown) {
       if (lifetime.signal.aborted) {
         return;
@@ -488,7 +506,7 @@
         選ばれている1件の枠では、下の一覧は「切り替える」の代わりに「切り替え直す」を出す（作業単位 D-19）。
         押せば同じ差し替えになるが、起こしていないことを言って起こすかを聞くのは、ここだけ。
         見張り番は `tests/upstream-panel-start.test.ts` と、`tests/upstream-panel.test.ts` の
-        「本文の面を起こしていないときに、書いた節の外で押せるのは「起こす」だけ」。
+        「本文の面を起こしていないときに、書いた節の外で押せるのは「起こす」「いま確かめる」と、試験の「短く試す」「止める」だけ」。
       -->
       {#if profileToStart(report) !== null}
         {@const name = profileToStart(report) ?? ""}
@@ -636,5 +654,12 @@
     この実行ファイルの切り替えの状態（`selected_profile`）。**観測が読めない間は `null`**（印を付けない）。
     切り替えの応答を [`adopt`] で採ると、印もその名前へ移る。
   -->
-  <UpstreamProfiles onswitched={adopt} selected={report?.selected_profile ?? null} />
+  <!--
+    **上流を短く試す**（作業単位 A-19 = marukei/personacore#37 / ADR-0074）。**観測の節の外、書いたプロファイルの節の前に置く**
+    （候補を書く場所はこの下の節だ、と案内するため。観測の節には押せるものを増やさない）。
+    中身は `UpstreamTrial.svelte`。ここは置くだけで、差し替えの後に読み直す合図（`switches`）を渡す。
+  -->
+  <UpstreamTrial {pollIntervalMs} reloadKey={switches} />
+
+  <UpstreamProfiles onswitched={adoptSwitch} selected={report?.selected_profile ?? null} />
 </section>
